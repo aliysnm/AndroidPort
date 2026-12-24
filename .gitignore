@@ -1,0 +1,12 @@
+/downloads/
+/output/
+/src/
+/tools/
+/image/*
+!/image/factory/
+/Android.exe
+/build_owner.txt
+/HANDOFF.MD
+__pycache__/
+*.pyc
+*.log

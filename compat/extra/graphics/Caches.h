@@ -1,0 +1,3 @@
+#ifndef COMPAT_GRAPHICS_CACHES_H
+#define COMPAT_GRAPHICS_CACHES_H
+#endif

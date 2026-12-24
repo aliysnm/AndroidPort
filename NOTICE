@@ -1,0 +1,14 @@
+AndroidPort
+Copyright 2026 aliysnm
+
+Licensed under the Apache License, Version 2.0. Redistributions, modified or not,
+must keep this notice and credit aliysnm, as described in section 4 of the license.
+
+This license covers the code written for AndroidPort. Files that carry their own
+copyright or license notice, and third-party sources and images fetched at build
+time, remain under their own licenses.
+
+The Android robot is reproduced or modified from work created and shared by Google
+and used according to terms described in the Creative Commons 3.0 Attribution License.
+Android is a trademark of Google LLC. This project is not affiliated with or
+endorsed by Google.
