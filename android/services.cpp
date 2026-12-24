@@ -60,7 +60,7 @@ public:
         CompatPower last;
         compat_power_status(&last);
         for (;;) {
-            sleep(5);
+            sleep(1);
             CompatPower power;
             compat_power_status(&power);
             if (!memcmp(&power, &last, sizeof(power)))
@@ -124,9 +124,18 @@ private:
     }
 };
 
-static void* watch_battery(void* registry)
+struct BatteryWatch {
+    JavaVM* jvm;
+    BatteryRegistry* registry;
+};
+
+static void* watch_battery(void* payload)
 {
-    ((BatteryRegistry*) registry)->watch();
+    BatteryWatch* watch = (BatteryWatch*) payload;
+    JNIEnv* env = NULL;
+    if (watch->jvm->AttachCurrentThread(&env, NULL) == JNI_OK)
+        watch->registry->watch();
+    delete watch;
     return NULL;
 }
 
@@ -428,8 +437,13 @@ static void init_system_services(JNIEnv* env, jobject)
     BatteryRegistry* battery = new BatteryRegistry();
     defaultServiceManager()->addService(String16("batterypropreg"), battery);
     pthread_t watcher;
-    if (pthread_create(&watcher, NULL, watch_battery, battery) == 0)
-        pthread_detach(watcher);
+    if (jvm) {
+        BatteryWatch* watch = new BatteryWatch();
+        watch->jvm = jvm;
+        watch->registry = battery;
+        if (pthread_create(&watcher, NULL, watch_battery, watch) == 0)
+            pthread_detach(watcher);
+    }
     defaultServiceManager()->addService(String16("android.security.keystore"), new KeystoreService());
     defaultServiceManager()->addService(String16("mount"), new StorageService());
     defaultServiceManager()->addService(String16("network_management"), new StubService("android.os.INetworkManagementService"));
