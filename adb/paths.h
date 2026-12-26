@@ -1,9 +1,14 @@
 #ifndef ADB_PATHS_H
 #define ADB_PATHS_H
 
-#include <windows.h>
+#include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 #define PATH_LEN 1024
 
@@ -13,30 +18,56 @@ static char image_root[PATH_LEN];
 static void init_paths(void)
 {
     char value[PATH_LEN];
+    char resolved[PATH_MAX];
+    const char *env_run = getenv("ANDROID_RUN");
+    const char *env_root = getenv("COMPAT_ROOT");
     char *p;
-    GetModuleFileNameA(NULL, run_dir, sizeof(run_dir));
-    p = strrchr(run_dir, '\\');
-    if (p)
-        *p = 0;
-    if (!GetEnvironmentVariableA("COMPAT_ROOT", value, sizeof(value)))
-        snprintf(value, sizeof(value), "%s\\..\\..\\image", run_dir);
-    if (!GetFullPathNameA(value, sizeof(image_root), image_root, NULL))
+    ssize_t n;
+    if (env_run && *env_run) {
+        snprintf(run_dir, sizeof(run_dir), "%s", env_run);
+    } else {
+        n = readlink("/proc/self/exe", run_dir, sizeof(run_dir) - 1);
+        if (n > 0) {
+            run_dir[n] = 0;
+            p = strrchr(run_dir, '/');
+            if (p)
+                *p = 0;
+        } else {
+            snprintf(run_dir, sizeof(run_dir), ".");
+        }
+    }
+    if (env_root && *env_root)
+        snprintf(value, sizeof(value), "%s", env_root);
+    else
+        snprintf(value, sizeof(value), "%s/../../image", run_dir);
+    if (realpath(value, resolved))
+        snprintf(image_root, sizeof(image_root), "%s", resolved);
+    else
         snprintf(image_root, sizeof(image_root), "%s", value);
     p = image_root + strlen(image_root);
-    if (p > image_root && p[-1] == '\\')
-        p[-1] = 0;
+    while (p > image_root + 1 && p[-1] == '/')
+        *--p = 0;
 }
 
 static void power_request(const char *kind)
 {
-    char name[64];
-    HANDLE event;
-    snprintf(name, sizeof(name), "Local\\AndroidPort.%s", kind);
-    event = OpenEventA(EVENT_MODIFY_STATE, FALSE, name);
-    if (event) {
-        SetEvent(event);
-        CloseHandle(event);
+    const char *rt = getenv("ANDROIDPORT_RUNTIME");
+    struct sockaddr_un addr;
+    char msg[64];
+    int sock;
+    if (!rt || !*rt)
+        rt = "/tmp/androidport";
+    sock = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (sock < 0)
+        return;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/power.sock", rt);
+    if (connect(sock, (struct sockaddr *) &addr, sizeof(addr)) == 0) {
+        int len = snprintf(msg, sizeof(msg), "%s\n", kind);
+        (void) send(sock, msg, (size_t) len, MSG_NOSIGNAL);
     }
+    close(sock);
 }
 
 static int under(const char *path, const char *base)
@@ -88,7 +119,7 @@ static int normalize_path(const char *cwd, const char *path, char *out)
             out[used] = 0;
             continue;
         }
-        if (memchr(start, ':', size) || memchr(start, '\\', size) || start[size - 1] == '.' || start[size - 1] == ' ')
+        if (memchr(start, ':', size) || memchr(start, '\\', size))
             return 0;
         if (used + size + 2 >= PATH_LEN - 64)
             return 0;
@@ -111,13 +142,7 @@ static int normalize_path(const char *cwd, const char *path, char *out)
 
 static void host_path(const char *path, char *out, size_t size)
 {
-    char *p;
-    size_t base = strlen(image_root);
     snprintf(out, size, "%s%s", image_root, strcmp(path, "/") ? path : "");
-    for (p = out + (base < size ? base : 0); *p; p++) {
-        if (*p == '/')
-            *p = '\\';
-    }
 }
 
 static int writable_path(const char *path)

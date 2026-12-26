@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-#define INPUT_PIPE "\\\\.\\pipe\\compat-entry"
+#define INPUT_SOCK_NAME "input.sock"
 #define INPUT_TOUCH 1
 #define INPUT_KEYBOARD 0
 

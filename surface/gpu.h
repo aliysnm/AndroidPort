@@ -2,7 +2,6 @@
 #define GPU_H
 
 #include <stdint.h>
-#include <windows.h>
 
 #define GPU_FORMAT_RGBA 1
 #define GPU_FORMAT_RGBX 2
@@ -34,7 +33,7 @@ typedef struct {
     int opaque;
 } GpuLayer;
 
-int gpu_start(HWND window);
+int gpu_start(void *window);
 int gpu_begin(int logical_width, int logical_height, int client_width, int client_height);
 void gpu_draw(const GpuLayer *layer);
 void gpu_dim(float alpha);

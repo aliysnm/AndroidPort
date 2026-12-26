@@ -1,13 +1,23 @@
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <ntsecapi.h>
-#include <shellapi.h>
-#include <wchar.h>
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/file.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/utsname.h>
+#include <sys/wait.h>
 #include <time.h>
-#include "../binder/protocol.h"
-#include "../surface/setup.h"
+#include <unistd.h>
 
 #define PATH_LEN 1024
 #define SCREEN_DENSITY 160
@@ -16,164 +26,197 @@
 #define RESULT_SHUTDOWN 3
 #define RESULT_REBOOT 4
 #define RESULT_RECOVERY 5
-#define WIDE_PATH 2048
-#define MODEM_PIPE "\\\\.\\pipe\\compat-socket_ops-modemd"
 
-static char root[PATH_LEN];
-static char run[PATH_LEN];
-static char logs[PATH_LEN];
-static HANDLE job_object;
-static HANDLE power_events[3];
+static char home_root[PATH_LEN];
+static char app_root[PATH_LEN];
+static char run_dir[PATH_LEN];
+static char bin64_dir[PATH_LEN];
+static char logs_dir[PATH_LEN];
+static char runtime_dir[PATH_LEN];
+static pid_t children[16];
+static int child_count = 0;
 
-static void file_path(char *dest, const char *body, const char *extra)
+static int file_exists(const char *path)
 {
-    snprintf(dest, PATH_LEN, "%s\\%s", body, extra);
+    return access(path, F_OK) == 0;
 }
 
-static int file_exists(const char *file_ops)
+static void show_error(const char *msg)
 {
-    return GetFileAttributesA(file_ops) != INVALID_FILE_ATTRIBUTES;
-}
-
-typedef struct {
-    int width;
-    int height;
-} WindowSize;
-
-static WindowSize read_window_size(void)
-{
-    WindowSize size = { 1280, 800 };
-    char path[PATH_LEN];
-    int width, height;
-    FILE *f;
-    snprintf(path, sizeof(path), "%s\\image\\data\\screen.txt", root);
-    f = fopen(path, "rb");
-    if (!f)
-        return size;
-    if (fscanf(f, "%d %d", &width, &height) == 2 && width >= 320 && width <= 8192 && height >= 320 && height <= 8192) {
-        size.width = width;
-        size.height = height;
+    fprintf(stderr, "AndroidPort: %s\n", msg);
+    if (fork() == 0) {
+        execlp("zenity", "zenity", "--error", "--title=AndroidPort", "--text", msg, NULL);
+        execlp("kdialog", "kdialog", "--error", msg, "--title", "AndroidPort", NULL);
+        _exit(127);
     }
-    fclose(f);
-    return size;
 }
 
-static void set_env_number(const char *itemName, int number)
+static void mkdir_p(const char *path)
+{
+    char buf[PATH_LEN];
+    char *p;
+    snprintf(buf, sizeof(buf), "%s", path);
+    for (p = buf + 1; *p; p++) {
+        if (*p == '/') {
+            *p = 0;
+            mkdir(buf, 0755);
+            *p = '/';
+        }
+    }
+    mkdir(buf, 0755);
+}
+
+static void ensure_home_dir(const char *rel)
+{
+    char full[PATH_LEN];
+    snprintf(full, sizeof(full), "%s/%s", home_root, rel);
+    mkdir_p(full);
+}
+
+static int copy_file(const char *src, const char *dst)
+{
+    int in_fd = open(src, O_RDONLY | O_CLOEXEC);
+    int out_fd;
+    unsigned char buf[65536];
+    ssize_t n;
+    if (in_fd < 0)
+        return 0;
+    out_fd = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (out_fd < 0) {
+        close(in_fd);
+        return errno == EEXIST;
+    }
+    while ((n = read(in_fd, buf, sizeof(buf))) > 0) {
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(out_fd, buf + off, (size_t) (n - off));
+            if (w <= 0) {
+                close(in_fd);
+                close(out_fd);
+                unlink(dst);
+                return 0;
+            }
+            off += w;
+        }
+    }
+    close(in_fd);
+    close(out_fd);
+    return n == 0;
+}
+
+static int copy_tree(const char *src, const char *dst)
+{
+    DIR *d = opendir(src);
+    struct dirent *ent;
+    int ok = 1;
+    mkdir_p(dst);
+    if (!d)
+        return 0;
+    while ((ent = readdir(d)) != NULL) {
+        char k[PATH_LEN], h[PATH_LEN];
+        struct stat st;
+        if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, ".."))
+            continue;
+        snprintf(k, sizeof(k), "%s/%s", src, ent->d_name);
+        snprintf(h, sizeof(h), "%s/%s", dst, ent->d_name);
+        if (stat(k, &st) == 0 && S_ISDIR(st.st_mode))
+            ok = copy_tree(k, h) && ok;
+        else if (!file_exists(h))
+            ok = copy_file(k, h) && ok;
+    }
+    closedir(d);
+    return ok;
+}
+
+static int remove_contents(const char *folder, int keep_host_settings)
+{
+    DIR *d = opendir(folder);
+    struct dirent *ent;
+    int ok = 1;
+    if (!d)
+        return errno == ENOENT;
+    while ((ent = readdir(d)) != NULL) {
+        char child[PATH_LEN];
+        struct stat st;
+        if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, ".."))
+            continue;
+        if (keep_host_settings && (!strcmp(ent->d_name, "screen.txt") || !strcmp(ent->d_name, "modem.conf")))
+            continue;
+        snprintf(child, sizeof(child), "%s/%s", folder, ent->d_name);
+        if (lstat(child, &st) == 0 && S_ISDIR(st.st_mode)) {
+            ok = remove_contents(child, 0) && ok;
+            if (rmdir(child) != 0)
+                ok = 0;
+        } else {
+            if (unlink(child) != 0)
+                ok = 0;
+        }
+    }
+    closedir(d);
+    return ok;
+}
+
+static void set_env_number(const char *name, int number)
 {
     char value[16];
     snprintf(value, sizeof(value), "%d", number);
-    SetEnvironmentVariableA(itemName, value);
+    setenv(name, value, 1);
 }
 
 static void apply_screen(void)
 {
-    WindowSize size = read_window_size();
-    int half_width = GetSystemMetrics(SM_CXVIRTUALSCREEN) / 2;
-    int half_height = GetSystemMetrics(SM_CYVIRTUALSCREEN) / 2;
-    set_env_number("WINDOW_WIDTH", size.width);
-    set_env_number("WINDOW_HEIGHT", size.height);
-    set_env_number("SCREEN_WIDTH", size.width > half_width ? size.width : half_width);
-    set_env_number("SCREEN_HEIGHT", size.height > half_height ? size.height : half_height);
+    int w = 1280, h = 800;
+    char path[PATH_LEN];
+    FILE *f;
+    snprintf(path, sizeof(path), "%s/image/data/screen.txt", home_root);
+    f = fopen(path, "rb");
+    if (f) {
+        int tw = 0, th = 0;
+        if (fscanf(f, "%d %d", &tw, &th) == 2 && tw >= 320 && tw <= 8192 && th >= 320 && th <= 8192) {
+            w = tw;
+            h = th;
+        }
+        fclose(f);
+    }
+    set_env_number("WINDOW_WIDTH", w);
+    set_env_number("WINDOW_HEIGHT", h);
+    set_env_number("SCREEN_WIDTH", w);
+    set_env_number("SCREEN_HEIGHT", h);
     set_env_number("SCREEN_DPI", SCREEN_DENSITY);
 }
 
-static void show_error(const char *textStr)
+static int read_dmi(const char *name, char *out, size_t size)
 {
-    MessageBoxA(NULL, textStr, "Android", MB_ICONERROR | MB_OK);
-}
-
-static void ensure_dir(const char *relative)
-{
-    char fullBuf[PATH_LEN];
-    char *p;
-    file_path(fullBuf, root, relative);
-    for (p = fullBuf + strlen(root) + 1; *p; p++) {
-        if (*p == '\\') {
-            *p = 0;
-            CreateDirectoryA(fullBuf, NULL);
-            *p = '\\';
-        }
-    }
-    CreateDirectoryA(fullBuf, NULL);
-}
-
-static int copy_tree(const char *srcRef, const char *dest)
-{
-    char lookup[PATH_LEN], k[PATH_LEN], h[PATH_LEN];
-    WIN32_FIND_DATAA info;
-    HANDLE find_obj;
-    int isOk = 1;
-    CreateDirectoryA(dest, NULL);
-    file_path(lookup, srcRef, "*");
-    find_obj = FindFirstFileA(lookup, &info);
-    if (find_obj == INVALID_HANDLE_VALUE)
-        return 0;
-    do {
-        if (!strcmp(info.cFileName, ".") || !strcmp(info.cFileName, ".."))
-            continue;
-        file_path(k, srcRef, info.cFileName);
-        file_path(h, dest, info.cFileName);
-        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-            isOk = copy_tree(k, h) && isOk;
-        else if (!file_exists(h))
-            isOk = CopyFileA(k, h, TRUE) && isOk;
-    } while (FindNextFileA(find_obj, &info));
-    FindClose(find_obj);
-    return isOk;
-}
-
-static void init_urandom(void)
-{
-    char file_ops[PATH_LEN];
-    unsigned char payload[4096];
-    DWORD written = 0;
-    HANDLE h;
-    file_path(file_ops, root, "image\\dev\\urandom");
-    if (file_exists(file_ops) || !RtlGenRandom(payload, sizeof(payload)))
-        return;
-    h = CreateFileA(file_ops, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE)
-        return;
-    WriteFile(h, payload, sizeof(payload), &written, NULL);
-    CloseHandle(h);
-}
-
-static int read_bios(const char *itemName, char *val, DWORD span)
-{
-    return RegGetValueA(HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\BIOS", itemName, RRF_RT_REG_SZ, NULL,
-                        val, &span) == ERROR_SUCCESS && val[0];
-}
-
-static void build_number(const char *model_number, char *text, size_t size)
-{
-    char path[PATH_LEN], owner[64] = "";
+    char path[256];
     FILE *f;
-    file_path(path, root, "build_owner.txt");
+    snprintf(path, sizeof(path), "/sys/class/dmi/id/%s", name);
     f = fopen(path, "rb");
-    if (f) {
-        if (!fgets(owner, sizeof(owner), f))
-            owner[0] = 0;
+    if (!f)
+        return 0;
+    if (!fgets(out, (int) size, f)) {
         fclose(f);
+        return 0;
     }
-    owner[strcspn(owner, "\r\n")] = 0;
-    snprintf(text, size, "%s%s%s", owner, owner[0] ? "@" : "", model_number);
+    fclose(f);
+    out[strcspn(out, "\r\n")] = 0;
+    return out[0] != 0;
 }
 
 static int stock_property(const char *key, char *value, size_t size)
 {
     char path[PATH_LEN], line[256];
-    size_t length = strlen(key);
+    size_t len = strlen(key);
     int found = 0;
     FILE *f;
-    file_path(path, root, "image\\system\\build.prop");
+    snprintf(path, sizeof(path), "%s/image/system/build.prop", home_root);
     f = fopen(path, "rb");
     if (!f)
         return 0;
     while (!found && fgets(line, sizeof(line), f)) {
-        if (strncmp(line, key, length) || line[length] != '=')
+        if (strncmp(line, key, len) || line[len] != '=')
             continue;
         line[strcspn(line, "\r\n")] = 0;
-        snprintf(value, size, "%s", line + length + 1);
+        snprintf(value, size, "%s", line + len + 1);
         found = 1;
     }
     fclose(f);
@@ -191,71 +234,64 @@ static void write_stamped(FILE *f, const char *key, const char *stock, const cha
         fprintf(f, "%s=%.*s%s%s\n", key, (int) (at - value), value, number, at + strlen(stock));
 }
 
-static void write_build_number(FILE *f, const char *product, const char *number)
-{
-    char stock[32];
-    const char *at = strchr(number, '@');
-    fprintf(f, "ro.build.display.id=%s\n", number);
-    fprintf(f, "gsm.version.baseband=%s\n", number);
-    if (at)
-        fprintf(f, "ro.build.user=%.*s\nro.build.host=%s\n", (int) (at - number), number, product);
-    SetEnvironmentVariableA("ANDROIDPORT_BUILD", number);
-    if (!stock_property("ro.build.version.incremental", stock, sizeof(stock)) || !stock[0])
-        return;
-    fprintf(f, "ro.androidport.stock=%s\nro.build.version.incremental=%s\n", stock, number);
-    write_stamped(f, "ro.build.description", stock, number);
-    write_stamped(f, "ro.build.fingerprint", stock, number);
-}
-
 static void write_hardware(void)
 {
-    char file_ops[PATH_LEN];
-    char manufacturer[64], product[64], familyName[64], model[92], number[92];
+    char path[PATH_LEN];
+    char manufacturer[64] = "", product[64] = "LinuxPC", family[64] = "", model[92], number[92];
+    char owner[64] = "";
     FILE *f;
-    file_path(file_ops, root, "image\\data\\hardware.prop");
-    f = fopen(file_ops, "wb");
+    snprintf(path, sizeof(path), "%s/build_owner.txt", app_root);
+    f = fopen(path, "rb");
+    if (f) {
+        if (fgets(owner, sizeof(owner), f))
+            owner[strcspn(owner, "\r\n")] = 0;
+        fclose(f);
+    }
+    read_dmi("product_name", product, sizeof(product));
+    read_dmi("sys_vendor", manufacturer, sizeof(manufacturer));
+    read_dmi("product_family", family, sizeof(family));
+    if (!strcmp(family, product))
+        family[0] = 0;
+    snprintf(model, sizeof(model), "%.60s%s%.28s", family, family[0] ? " " : "", product);
+    snprintf(number, sizeof(number), "%s%s%s", owner, owner[0] ? "@" : "", product);
+    snprintf(path, sizeof(path), "%s/image/data/hardware.prop", home_root);
+    f = fopen(path, "wb");
     if (!f)
         return;
     fprintf(f, "ro.sf.lcd_density=%d\nro.build.characteristics=tablet\n", SCREEN_DENSITY);
-    if (read_bios("SystemProductName", product, sizeof(product))) {
-        if (!read_bios("SystemManufacturer", manufacturer, sizeof(manufacturer)))
-            manufacturer[0] = 0;
-        if (!read_bios("SystemFamily", familyName, sizeof(familyName)) || !strcmp(familyName, product))
-            familyName[0] = 0;
-        snprintf(model, sizeof(model), "%.60s%s%.28s", familyName, familyName[0] ? " " : "", product);
-        build_number(product, number, sizeof(number));
-        fprintf(f, "ro.product.model=%s\n", model);
-        write_build_number(f, product, number);
-        if (manufacturer[0])
-            fprintf(f, "ro.product.manufacturer=%s\n", manufacturer);
+    fprintf(f, "ro.product.model=%s\n", model);
+    fprintf(f, "ro.build.display.id=%s\ngsm.version.baseband=%s\n", number, number);
+    if (manufacturer[0])
+        fprintf(f, "ro.product.manufacturer=%s\n", manufacturer);
+    setenv("ANDROIDPORT_BUILD", number, 1);
+    {
+        char stock[32];
+        if (stock_property("ro.build.version.incremental", stock, sizeof(stock)) && stock[0]) {
+            fprintf(f, "ro.androidport.stock=%s\nro.build.version.incremental=%s\n", stock, number);
+            write_stamped(f, "ro.build.description", stock, number);
+            write_stamped(f, "ro.build.fingerprint", stock, number);
+        }
     }
     fclose(f);
 }
 
-static void write_build_prop(void)
+static void write_proc_version(void)
 {
-    char file_ops[PATH_LEN], buildOut[16], dateBuf[64], number[92];
-    DWORD span = sizeof(buildOut);
-    time_t currentTime = time(NULL);
+    char path[PATH_LEN], date_buf[64];
+    struct utsname u;
+    time_t now = time(NULL);
+    const char *build = getenv("ANDROIDPORT_BUILD");
     FILE *f;
-    if (RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "CurrentBuildNumber",
-                     RRF_RT_REG_SZ, NULL, buildOut, &span) != ERROR_SUCCESS)
-        return;
-    strftime(dateBuf, sizeof(dateBuf), "%a %b %d %H:%M:%S %Y", localtime(&currentTime));
-    file_path(file_ops, root, "image\\proc\\version");
-    f = fopen(file_ops, "wb");
+    memset(&u, 0, sizeof(u));
+    uname(&u);
+    strftime(date_buf, sizeof(date_buf), "%a %b %d %H:%M:%S %Y", localtime(&now));
+    snprintf(path, sizeof(path), "%s/image/proc/version", home_root);
+    f = fopen(path, "wb");
     if (!f)
         return;
-    fprintf(f, "Linux version Windows-NT-10.0.%s (%s) (gcc version %s ) #1 %s\n", buildOut,
-            GetEnvironmentVariableA("ANDROIDPORT_BUILD", number, sizeof(number)) ? number : "AndroidPort", __VERSION__, dateBuf);
+    fprintf(f, "Linux version %s (%s) (gcc version %s ) #1 %s\n",
+            u.release[0] ? u.release : "6.0", build ? build : "AndroidPort", __VERSION__, date_buf);
     fclose(f);
-}
-
-static void set_env_default(const char *itemName, const char *fallback)
-{
-    char val[2];
-    if (!GetEnvironmentVariableA(itemName, val, sizeof(val)) && GetLastError() == ERROR_ENVVAR_NOT_FOUND)
-        SetEnvironmentVariableA(itemName, fallback);
 }
 
 static void setup_environment(void)
@@ -264,176 +300,269 @@ static void setup_environment(void)
         "core", "conscrypt", "okhttp", "core-junit", "bouncycastle", "ext", "framework", "framework2",
         "telephony-common", "voip-common", "mms-common", "android.policy", "services", "apache-xml", "webviewchromium"
     };
-    static const struct { const char *itemName; const char *val; } statics[] = {
-        { "ANDROID_ROOT", "/system" }, { "ANDROID_DATA", "/data" }, { "CLASSPATH", "" },
-        { "LD_LIBRARY_PATH", "/system/lib" }, { "EXTERNAL_STORAGE", "/storage/sdcard" },
-        { "ANDROID_STORAGE", "/storage" }, { "ANDROID_ASSETS", "/system/app" }, { "ASEC_MOUNTPOINT", "/mnt/asec" },
-        { "LOOP_MOUNTPOINT", "/mnt/obb" }
-    };
-    static char paths[32768];
-    static char bootClasspath[4096];
-    static char prevVal[24576];
-    char image[PATH_LEN];
-    unsigned int i;
+    char boot_cp[4096];
+    char image_path[PATH_LEN];
     size_t n = 0;
-    for (i = 0; i < sizeof(statics) / sizeof(statics[0]); i++)
-        SetEnvironmentVariableA(statics[i].itemName, statics[i].val);
-    set_env_default("ANDROID_LOG_TAGS", "*:i");
-    set_env_default("SURFACE_HIDDEN", "0");
+    unsigned int i;
+    setenv("ANDROID_ROOT", "/system", 1);
+    setenv("ANDROID_DATA", "/data", 1);
+    setenv("CLASSPATH", "", 1);
+    setenv("EXTERNAL_STORAGE", "/storage/sdcard", 1);
+    setenv("ANDROID_STORAGE", "/storage", 1);
+    setenv("ANDROID_ASSETS", "/system/app", 1);
+    setenv("ASEC_MOUNTPOINT", "/mnt/asec", 1);
+    setenv("LOOP_MOUNTPOINT", "/mnt/obb", 1);
+    if (!getenv("ANDROID_LOG_TAGS"))
+        setenv("ANDROID_LOG_TAGS", "*:i", 1);
+    if (!getenv("SURFACE_HIDDEN"))
+        setenv("SURFACE_HIDDEN", "0", 1);
     for (i = 0; i < sizeof(classes) / sizeof(classes[0]); i++)
-        n += (size_t) snprintf(bootClasspath + n, sizeof(bootClasspath) - n, "%s/system/framework/%s.jar", i ? ":" : "", classes[i]);
-    SetEnvironmentVariableA("BOOTCLASSPATH", bootClasspath);
-    file_path(image, root, "image");
-    SetEnvironmentVariableA("COMPAT_ROOT", image);
-    if (!GetEnvironmentVariableA("PATH", prevVal, sizeof(prevVal)))
-        prevVal[0] = 0;
-    snprintf(paths, sizeof(paths), "%s;%s", run, prevVal);
-    SetEnvironmentVariableA("PATH", paths);
-}
-
-static HANDLE record_file(const char *itemName, const char *kind)
-{
-    char file_ops[PATH_LEN], prevVal[PATH_LEN];
-    SECURITY_ATTRIBUTES inheritAttrs = { sizeof(inheritAttrs), NULL, TRUE };
-    snprintf(file_ops, sizeof(file_ops), "%s\\%s.%s.txt", logs, itemName, kind);
-    snprintf(prevVal, sizeof(prevVal), "%s\\%s.%s.prev.txt", logs, itemName, kind);
-    MoveFileExA(file_ops, prevVal, MOVEFILE_REPLACE_EXISTING);
-    return CreateFileA(file_ops, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritAttrs, CREATE_ALWAYS,
-                       FILE_ATTRIBUTE_NORMAL, NULL);
-}
-
-static HANDLE start_process(const char *itemName, const char *program, const char *argList)
-{
-    char run_command[4096];
-    char fullBuf[PATH_LEN];
-    STARTUPINFOA startMark;
-    PROCESS_INFORMATION process;
-    BOOL isOk;
-    const char *ident = strcmp(itemName, "sysproc") ? NULL : "1000";
-    SetEnvironmentVariableA("COMPAT_UID", ident);
-    SetEnvironmentVariableA("COMPAT_GID", ident);
-    file_path(fullBuf, run, program);
-    snprintf(run_command, sizeof(run_command), "\"%s\"%s%s", fullBuf, argList ? " " : "", argList ? argList : "");
-    memset(&startMark, 0, sizeof(startMark));
-    startMark.cb = sizeof(startMark);
-    startMark.dwFlags = STARTF_USESTDHANDLES;
-    startMark.hStdOutput = record_file(itemName, "waveOut");
-    startMark.hStdError = record_file(itemName, "err");
-    isOk = CreateProcessA(fullBuf, run_command, NULL, NULL, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED, NULL, root, &startMark, &process);
-    CloseHandle(startMark.hStdOutput);
-    CloseHandle(startMark.hStdError);
-    if (!isOk)
-        return NULL;
-    AssignProcessToJobObject(job_object, process.hProcess);
-    ResumeThread(process.hThread);
-    CloseHandle(process.hThread);
-    return process.hProcess;
-}
-
-static HANDLE create_job_object(void)
-{
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limitInfo;
-    HANDLE work = CreateJobObjectA(NULL, NULL);
-    if (!work)
-        return NULL;
-    memset(&limitInfo, 0, sizeof(limitInfo));
-    limitInfo.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    SetInformationJobObject(work, JobObjectExtendedLimitInformation, &limitInfo, sizeof(limitInfo));
-    return work;
-}
-
-static int apk_path(wchar_t *file_path, DWORD span)
-{
-    int itemCount = 0;
-    wchar_t **argStr = CommandLineToArgvW(GetCommandLineW(), &itemCount);
-    int found = 0;
-    if (argStr && itemCount > 1) {
-        DWORD n = GetFullPathNameW(argStr[1], span, file_path, NULL);
-        found = n > 4 && n < span && !_wcsicmp(file_path + n - 4, L".apk");
-    }
-    LocalFree(argStr);
-    return found;
-}
-
-static void log_exit(const char *itemName, HANDLE process)
-{
-    char file_ops[PATH_LEN];
-    DWORD kod = 0;
-    SYSTEMTIME an;
-    FILE *f;
-    GetExitCodeProcess(process, &kod);
-    GetLocalTime(&an);
-    file_path(file_ops, logs, "start.txt");
-    f = fopen(file_ops, "ab");
-    if (!f)
-        return;
-    fprintf(f, "%04d-%02d-%02d %02d:%02d:%02d %s exit=0x%08lx\n", an.wYear, an.wMonth, an.wDay, an.wHour, an.wMinute,
-            an.wSecond, itemName, kod);
-    fclose(f);
-}
-
-static void stop_job(HANDLE job)
-{
-    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info;
-    int i;
-    TerminateJobObject(job, 0);
-    for (i = 0; i < 200; i++) {
-        if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &info, sizeof(info), NULL)
-            || !info.ActiveProcesses)
-            break;
-        Sleep(50);
-    }
-    CloseHandle(job);
-}
-
-static int remove_contents(const wchar_t *folder, int keep_host_settings)
-{
-    wchar_t pattern[WIDE_PATH], child[WIDE_PATH];
-    WIN32_FIND_DATAW info;
-    HANDLE search;
-    int ok = 1;
-    _snwprintf(pattern, WIDE_PATH, L"%ls\\*", folder);
-    pattern[WIDE_PATH - 1] = 0;
-    search = FindFirstFileW(pattern, &info);
-    if (search == INVALID_HANDLE_VALUE)
-        return GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND;
-    do {
-        if (!wcscmp(info.cFileName, L".") || !wcscmp(info.cFileName, L".."))
-            continue;
-        if (keep_host_settings && (!_wcsicmp(info.cFileName, L"screen.txt") || !_wcsicmp(info.cFileName, L"modem.conf")))
-            continue;
-        _snwprintf(child, WIDE_PATH, L"%ls\\%ls", folder, info.cFileName);
-        child[WIDE_PATH - 1] = 0;
-        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            if (!(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
-                ok = remove_contents(child, 0) && ok;
-            SetFileAttributesW(child, FILE_ATTRIBUTE_NORMAL);
-            ok = RemoveDirectoryW(child) && ok;
+        n += (size_t) snprintf(boot_cp + n, sizeof(boot_cp) - n, "%s/system/framework/%s.jar", i ? ":" : "", classes[i]);
+    setenv("BOOTCLASSPATH", boot_cp, 1);
+    snprintf(image_path, sizeof(image_path), "%s/image", home_root);
+    setenv("COMPAT_ROOT", image_path, 1);
+    setenv("ANDROIDPORT_RUNTIME", runtime_dir, 1);
+    setenv("ANDROID_RUN", run_dir, 1);
+    setenv("ANDROID_BIN64", bin64_dir, 1);
+    setenv("ANDROID_LOGS", logs_dir, 1);
+    if (getenv("DISPLAY") && !getenv("SDL_VIDEODRIVER"))
+        setenv("SDL_VIDEODRIVER", "x11", 1);
+    {
+        const char *old_ld = getenv("LD_LIBRARY_PATH");
+        char new_ld[4096];
+        if (old_ld && *old_ld) {
+            if (!strstr(old_ld, run_dir))
+                snprintf(new_ld, sizeof(new_ld), "%s:%s:/vendor/lib:/system/lib", run_dir, old_ld);
+            else if (!strstr(old_ld, "/system/lib"))
+                snprintf(new_ld, sizeof(new_ld), "%s:/vendor/lib:/system/lib", old_ld);
+            else
+                snprintf(new_ld, sizeof(new_ld), "%s", old_ld);
         } else {
-            SetFileAttributesW(child, FILE_ATTRIBUTE_NORMAL);
-            ok = DeleteFileW(child) && ok;
+            snprintf(new_ld, sizeof(new_ld), "%s:/vendor/lib:/system/lib", run_dir);
         }
-    } while (FindNextFileW(search, &info));
-    FindClose(search);
+        setenv("LD_LIBRARY_PATH", new_ld, 1);
+    }
+}
+
+static int prepare_data(void)
+{
+    static const char *const dirs[] = {
+        "image/dev", "image/sys/class/net", "image/data/dalvik-cache", "image/data/system",
+        "image/data/data", "image/data/app", "image/data/misc", "image/data/app-lib",
+        "image/data/app-private", "image/data/app-asec", "image/data/drm", "image/data/media",
+        "image/data/resource-cache", "image/data/local/tmp", "image/storage/sdcard",
+        "image/cache", "image/cache/recovery", "image/proc", "image/mnt/asec", "image/mnt/obb"
+    };
+    char src[PATH_LEN], dst[PATH_LEN];
+    unsigned int i;
+    mkdir_p(logs_dir);
+    mkdir_p(runtime_dir);
+    for (i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
+        ensure_home_dir(dirs[i]);
+    if (strcmp(home_root, app_root) != 0) {
+        snprintf(src, sizeof(src), "%s/image/system", app_root);
+        snprintf(dst, sizeof(dst), "%s/image/system", home_root);
+        unlink(dst);
+        (void) symlink(src, dst);
+        snprintf(src, sizeof(src), "%s/image/factory", app_root);
+        snprintf(dst, sizeof(dst), "%s/image/factory", home_root);
+        unlink(dst);
+        (void) symlink(src, dst);
+        snprintf(src, sizeof(src), "%s/image/default.prop", app_root);
+        snprintf(dst, sizeof(dst), "%s/image/default.prop", home_root);
+        if (file_exists(src)) {
+            unlink(dst);
+            (void) symlink(src, dst);
+        }
+    }
+    snprintf(dst, sizeof(dst), "%s/image/data/local.prop", home_root);
+    if (file_exists(dst))
+        return 1;
+    snprintf(src, sizeof(src), "%s/image/factory", home_root);
+    snprintf(dst, sizeof(dst), "%s/image/data", home_root);
+    return copy_tree(src, dst);
+}
+
+static int open_log_fd(const char *name, const char *kind)
+{
+    char cur[PATH_LEN], prev[PATH_LEN];
+    snprintf(cur, sizeof(cur), "%s/%s.%s.txt", logs_dir, name, kind);
+    snprintf(prev, sizeof(prev), "%s/%s.%s.prev.txt", logs_dir, name, kind);
+    rename(cur, prev);
+    return open(cur, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+}
+
+static pid_t start_proc(const char *name, const char *dir, const char *program, char *const argv[], const char *uid)
+{
+    char full[PATH_LEN];
+    int out_fd, err_fd;
+    pid_t pid;
+    snprintf(full, sizeof(full), "%s/%s", dir, program);
+    out_fd = open_log_fd(name, "out");
+    err_fd = open_log_fd(name, "err");
+    pid = fork();
+    if (pid < 0) {
+        if (out_fd >= 0) close(out_fd);
+        if (err_fd >= 0) close(err_fd);
+        return -1;
+    }
+    if (pid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (out_fd >= 0) dup2(out_fd, STDOUT_FILENO);
+        if (err_fd >= 0) dup2(err_fd, STDERR_FILENO);
+        if (uid) {
+            setenv("COMPAT_UID", uid, 1);
+            setenv("COMPAT_GID", uid, 1);
+        } else {
+            unsetenv("COMPAT_UID");
+            unsetenv("COMPAT_GID");
+        }
+        execv(full, argv);
+        _exit(127);
+    }
+    if (out_fd >= 0) close(out_fd);
+    if (err_fd >= 0) close(err_fd);
+    if (child_count < 16)
+        children[child_count++] = pid;
+    return pid;
+}
+
+static void stop_all_children(void)
+{
+    int i;
+    for (i = 0; i < child_count; i++) {
+        if (children[i] > 0)
+            kill(children[i], SIGTERM);
+    }
+    usleep(200000);
+    for (i = 0; i < child_count; i++) {
+        if (children[i] > 0) {
+            kill(children[i], SIGKILL);
+            waitpid(children[i], NULL, 0);
+        }
+    }
+    child_count = 0;
+}
+
+static int send_unix_text(const char *sock_path, const char *text)
+{
+    struct sockaddr_un addr;
+    int sock = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    size_t len = strlen(text);
+    int ok = 0;
+    if (sock < 0)
+        return 0;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, sock_path, sizeof(addr.sun_path) - 1);
+    if (connect(sock, (struct sockaddr *) &addr, sizeof(addr)) == 0)
+        ok = (send(sock, text, len, MSG_NOSIGNAL) == (ssize_t) len);
+    close(sock);
     return ok;
 }
 
-static int empty_folder(const char *relative, int keep_host_settings)
+static int create_power_sock(void)
 {
-    char full[PATH_LEN];
-    wchar_t plain[PATH_LEN], wide[WIDE_PATH];
-    int attempt;
-    file_path(full, root, relative);
-    if (!MultiByteToWideChar(CP_ACP, 0, full, -1, plain, PATH_LEN))
-        return 0;
-    _snwprintf(wide, WIDE_PATH, L"\\\\?\\%ls", plain);
-    wide[WIDE_PATH - 1] = 0;
-    for (attempt = 0; attempt < 6; attempt++) {
-        if (remove_contents(wide, keep_host_settings))
+    struct sockaddr_un addr;
+    char path[108];
+    int sock = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (sock < 0)
+        return -1;
+    snprintf(path, sizeof(path), "%s/power.sock", runtime_dir);
+    unlink(path);
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+    if (bind(sock, (struct sockaddr *) &addr, sizeof(addr)) != 0 || listen(sock, 8) != 0) {
+        close(sock);
+        return -1;
+    }
+    chmod(path, 0600);
+    return sock;
+}
+
+static int wait_for_binder(void)
+{
+    char path[108];
+    int i;
+    snprintf(path, sizeof(path), "%s/binder.sock", runtime_dir);
+    for (i = 0; i < 200; i++) {
+        if (access(path, F_OK) == 0)
             return 1;
-        Sleep(500);
+        usleep(50000);
     }
     return 0;
+}
+
+static int run_android(void)
+{
+    char *a_binder[] = { (char *) "binderd", NULL };
+    char *a_sm[] = { (char *) "servicemanager", NULL };
+    char *a_inst[] = { (char *) "installd", NULL };
+    char *a_zyg[] = { (char *) "zygote", NULL };
+    char *a_adb[] = { (char *) "adbd", NULL };
+    char *a_mod[] = { (char *) "modemd", NULL };
+    char *a_surf[] = { (char *) "surfaced", NULL };
+    char *a_sys[] = { (char *) "app_process", (char *) "-Xrs", (char *) "-Xint:fast",
+                      (char *) "/system/bin", (char *) "com.android.server.SystemServer", NULL };
+    char cmd_path[PATH_LEN];
+    int power_fd;
+    pid_t p_surf, p_sys;
+
+    snprintf(cmd_path, sizeof(cmd_path), "%s/image/cache/recovery/command", home_root);
+    unlink(cmd_path);
+    power_fd = create_power_sock();
+    if (start_proc("binderd", run_dir, "binderd", a_binder, NULL) < 0) {
+        if (power_fd >= 0) close(power_fd);
+        return 1;
+    }
+    wait_for_binder();
+    start_proc("servicemanager", run_dir, "servicemanager", a_sm, NULL);
+    start_proc("installd", run_dir, "installd", a_inst, NULL);
+    start_proc("zygote", run_dir, "zygote", a_zyg, NULL);
+    start_proc("adbd", bin64_dir, "adbd", a_adb, NULL);
+    start_proc("modemd", run_dir, "modemd", a_mod, NULL);
+    p_surf = start_proc("surfaced", run_dir, "surfaced", a_surf, NULL);
+    usleep(700000);
+    p_sys = start_proc("sysproc", run_dir, "app_process", a_sys, "1000");
+    if (p_surf < 0 || p_sys < 0) {
+        if (power_fd >= 0) close(power_fd);
+        return 1;
+    }
+
+    for (;;) {
+        int status = 0;
+        pid_t dead;
+        if (power_fd >= 0) {
+            struct pollfd pfd = { power_fd, POLLIN, 0 };
+            if (poll(&pfd, 1, 100) > 0) {
+                int cli = accept4(power_fd, NULL, NULL, SOCK_CLOEXEC);
+                if (cli >= 0) {
+                    char buf[64];
+                    ssize_t n = recv(cli, buf, sizeof(buf) - 1, 0);
+                    close(cli);
+                    if (n > 0) {
+                        buf[n] = 0;
+                        close(power_fd);
+                        if (!strncmp(buf, "shutdown", 8)) return RESULT_SHUTDOWN;
+                        if (!strncmp(buf, "recovery", 8)) return RESULT_RECOVERY;
+                        if (!strncmp(buf, "reboot", 6)) return RESULT_REBOOT;
+                    }
+                }
+            }
+        } else {
+            usleep(100000);
+        }
+        dead = waitpid(-1, &status, WNOHANG);
+        if (dead == p_surf) {
+            if (power_fd >= 0) close(power_fd);
+            return 0;
+        }
+        if (dead == p_sys) {
+            if (power_fd >= 0) close(power_fd);
+            return RESULT_CRASHED;
+        }
+    }
 }
 
 static int wipe_requested(void)
@@ -441,248 +570,157 @@ static int wipe_requested(void)
     char path[PATH_LEN], line[256];
     int wanted = 0;
     FILE *f;
-    file_path(path, root, "image\\cache\\recovery\\command");
+    snprintf(path, sizeof(path), "%s/image/cache/recovery/command", home_root);
     f = fopen(path, "rb");
     if (!f)
         return 0;
     while (!wanted && fgets(line, sizeof(line), f))
         wanted = !strncmp(line, "--wipe_data", 11);
     fclose(f);
-    DeleteFileA(path);
+    unlink(path);
     return wanted;
 }
 
 static void factory_reset(void)
 {
-    int ok = empty_folder("image\\data", 1);
-    ok = empty_folder("image\\cache", 0) && ok;
-    if (!ok)
-        show_error("Factory reset could not remove every file. Close other programs that use the image folder and reset again.");
+    char p1[PATH_LEN], p2[PATH_LEN];
+    snprintf(p1, sizeof(p1), "%s/image/data", home_root);
+    snprintf(p2, sizeof(p2), "%s/image/cache", home_root);
+    if (!remove_contents(p1, 1) || !remove_contents(p2, 0))
+        show_error("Factory reset could not remove every file.");
 }
 
-static int run_android(void)
+static void resolve_dirs(void)
 {
-    static const char *const services_list[] = { "servicemanager", "installd", "zygote" };
-    HANDLE wait_for_log[5];
-    DWORD retVal;
-    unsigned int i;
-    char program[64], command[PATH_LEN];
-    file_path(command, root, "image\\cache\\recovery\\command");
-    DeleteFileA(command);
-    for (i = 0; i < 3; i++) {
-        ResetEvent(power_events[i]);
-        wait_for_log[2 + i] = power_events[i];
-    }
-    if (!start_process("binderd", "binderd.exe", NULL))
-        return 1;
-    for (i = 0; i < 200 && !WaitNamedPipeA(CB_PIPE_NAME, 50); i++)
-        Sleep(50);
-    for (i = 0; i < sizeof(services_list) / sizeof(services_list[0]); i++) {
-        snprintf(program, sizeof(program), "%s.exe", services_list[i]);
-        if (!start_process(services_list[i], program, NULL))
-            return 1;
-    }
-    start_process("adbd", "adbd.exe", NULL);
-    start_process("modemd", "modemd.exe", NULL);
-    wait_for_log[0] = start_process("surfaced", "surfaced.exe", NULL);
-    Sleep(700);
-    wait_for_log[1] = start_process("sysproc", "app_process.exe", "-Xrs -Xint:fast /system/bin com.android.server.SystemServer");
-    if (!wait_for_log[0] || !wait_for_log[1])
-        return 1;
-    retVal = WaitForMultipleObjects(5, wait_for_log, FALSE, INFINITE);
-    if (retVal == WAIT_OBJECT_0 || retVal == WAIT_OBJECT_0 + 1)
-        log_exit(retVal == WAIT_OBJECT_0 ? "surfaced" : "sysproc", wait_for_log[retVal - WAIT_OBJECT_0]);
-    CloseHandle(wait_for_log[0]);
-    CloseHandle(wait_for_log[1]);
-    if (retVal == WAIT_OBJECT_0 + 2)
-        return RESULT_SHUTDOWN;
-    if (retVal == WAIT_OBJECT_0 + 3)
-        return RESULT_REBOOT;
-    if (retVal == WAIT_OBJECT_0 + 4)
-        return RESULT_RECOVERY;
-    return retVal == WAIT_OBJECT_0 ? 0 : RESULT_CRASHED;
-}
-
-static int prepare_data(void)
-{
-    static const char *const dirs[] = {
-        "output\\logs", "image\\dev", "image\\sys\\class\\net", "image\\data\\dalvik-cache", "image\\data\\system", "image\\data\\data", "image\\data\\app",
-        "image\\data\\misc", "image\\data\\app-lib", "image\\data\\app-private", "image\\data\\app-asec",
-        "image\\data\\drm", "image\\data\\media", "image\\data\\resource-cache",
-        "image\\data\\local\\tmp", "image\\storage\\sdcard", "image\\cache", "image\\cache\\recovery", "image\\proc",
-        "image\\mnt\\asec", "image\\mnt\\obb"
-    };
-    char srcRef[PATH_LEN], dest[PATH_LEN];
-    unsigned int i;
-    for (i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
-        ensure_dir(dirs[i]);
-    init_urandom();
-    file_path(srcRef, root, "image\\factory");
-    file_path(dest, root, "image\\data\\local.prop");
-    if (file_exists(dest))
-        return 1;
-    file_path(dest, root, "image\\data");
-    return copy_tree(srcRef, dest);
-}
-
-static int send_modem(const char *text)
-{
-    HANDLE pipeHandle = INVALID_HANDLE_VALUE;
-    DWORD written = 0;
-    int attempt, sent;
-    for (attempt = 0; attempt < 5; attempt++) {
-        pipeHandle = CreateFileA(MODEM_PIPE, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
-        if (pipeHandle != INVALID_HANDLE_VALUE || GetLastError() != ERROR_PIPE_BUSY)
-            break;
-        WaitNamedPipeA(MODEM_PIPE, 1000);
-    }
-    if (pipeHandle == INVALID_HANDLE_VALUE)
-        return 0;
-    sent = WriteFile(pipeHandle, text, (DWORD) strlen(text), &written, NULL) && written == strlen(text);
-    if (sent)
-        FlushFileBuffers(pipeHandle);
-    CloseHandle(pipeHandle);
-    return sent;
-}
-
-static int settings_command(void)
-{
-    char path[MAX_PATH], command[MAX_PATH + 4];
-    STARTUPINFOA startup;
-    PROCESS_INFORMATION process;
-    char *slash;
-    int itemCount = 0;
-    wchar_t **argStr = CommandLineToArgvW(GetCommandLineW(), &itemCount);
-    int wanted = argStr && itemCount > 1 && !_wcsicmp(argStr[1], L"--settings");
-    LocalFree(argStr);
-    if (!wanted)
-        return 0;
-    if (!GetModuleFileNameA(NULL, path, MAX_PATH))
-        return 1;
-    slash = strrchr(path, '\\');
-    if (!slash || slash - path + 32 > MAX_PATH)
-        return 1;
-    strcpy(slash + 1, "output\\run\\settings.exe");
-    snprintf(command, sizeof(command), "\"%s\"", path);
-    memset(&startup, 0, sizeof(startup));
-    startup.cb = sizeof(startup);
-    if (CreateProcessA(path, command, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &process)) {
-        CloseHandle(process.hThread);
-        CloseHandle(process.hProcess);
-    }
-    return 1;
-}
-
-static int phone_command(void)
-{
-    int itemCount = 0, handled = 0;
-    wchar_t **argStr = CommandLineToArgvW(GetCommandLineW(), &itemCount);
-    wchar_t wide[128] = L"";
-    char text[256];
-    if (argStr && itemCount > 2 && !_wcsicmp(argStr[1], L"--call")) {
-        wchar_t number[64];
-        const wchar_t *from = argStr[2];
-        int used = 0;
-        for (; *from && used < 63; from++) {
-            if (wcschr(L"0123456789+*#", *from))
-                number[used++] = *from;
+    const char *appdir = getenv("APPDIR");
+    const char *home = getenv("HOME");
+    const char *env_home = getenv("ANDROIDPORT_HOME");
+    const char *xdg = getenv("XDG_RUNTIME_DIR");
+    if (appdir && *appdir) {
+        snprintf(app_root, sizeof(app_root), "%s/usr/share/androidport", appdir);
+        snprintf(run_dir, sizeof(run_dir), "%s/usr/bin32", appdir);
+        snprintf(bin64_dir, sizeof(bin64_dir), "%s/usr/bin", appdir);
+    } else {
+        char exe[PATH_LEN];
+        ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+        char *slash;
+        if (n > 0) {
+            size_t len;
+            exe[n] = 0;
+            slash = strrchr(exe, '/');
+            if (slash)
+                *slash = 0;
+            len = strlen(exe);
+            if (len > 13 && !strcmp(exe + len - 13, "/output/bin64"))
+                exe[len - 13] = 0;
+            snprintf(app_root, sizeof(app_root), "%s", exe);
+        } else {
+            snprintf(app_root, sizeof(app_root), ".");
         }
-        number[used] = 0;
-        _snwprintf(wide, 126, L"call %ls%ls%ls\n", number, itemCount > 3 ? L" " : L"", itemCount > 3 ? argStr[3] : L"");
-        handled = 1;
-    } else if (argStr && itemCount > 1 && !_wcsicmp(argStr[1], L"--hangup")) {
-        wcscpy(wide, L"hangup\n");
-        handled = 1;
+        snprintf(run_dir, sizeof(run_dir), "%s/output/run", app_root);
+        snprintf(bin64_dir, sizeof(bin64_dir), "%s/output/bin64", app_root);
     }
-    LocalFree(argStr);
-    if (!handled)
-        return 0;
-    if (!WideCharToMultiByte(CP_UTF8, 0, wide, -1, text, sizeof(text), NULL, NULL) || !send_modem(text))
-        show_error("Android is not running. Start Android.exe first, then try again.");
-    return 1;
+    if (getenv("ANDROID_RUN"))
+        snprintf(run_dir, sizeof(run_dir), "%s", getenv("ANDROID_RUN"));
+    if (getenv("ANDROID_BIN64"))
+        snprintf(bin64_dir, sizeof(bin64_dir), "%s", getenv("ANDROID_BIN64"));
+    if (env_home && *env_home)
+        snprintf(home_root, sizeof(home_root), "%s", env_home);
+    else if (appdir && *appdir && home && *home)
+        snprintf(home_root, sizeof(home_root), "%s/.local/share/AndroidPort", home);
+    else
+        snprintf(home_root, sizeof(home_root), "%s", app_root);
+    snprintf(logs_dir, sizeof(logs_dir), "%s/logs", home_root);
+    if (xdg && *xdg)
+        snprintf(runtime_dir, sizeof(runtime_dir), "%s/androidport", xdg);
+    else
+        snprintf(runtime_dir, sizeof(runtime_dir), "/tmp/androidport-%u", (unsigned int) getuid());
+    mkdir_p(runtime_dir);
+    chmod(runtime_dir, 0700);
 }
 
-int WINAPI WinMain(HINSTANCE sample, HINSTANCE prev, LPSTR run_command, int showCmd)
+int main(int argc, char **argv)
 {
-    char srcRef[PATH_LEN], dest[PATH_LEN];
-    char *endPos;
-    HANDLE singleton;
-    wchar_t apk[MAX_PATH];
-    int has_apk;
-    int retVal, test;
-    (void) sample;
-    (void) prev;
-    (void) run_command;
-    (void) showCmd;
+    char lock_path[PATH_LEN], check1[PATH_LEN], check2[PATH_LEN], apk_abs[PATH_MAX];
+    int lock_fd, has_apk = 0, ret = 0, crash_count = 0;
+    signal(SIGPIPE, SIG_IGN);
+    resolve_dirs();
 
-    SetProcessDPIAware();
-    if (settings_command() || phone_command())
-        return 0;
-    has_apk = apk_path(apk, MAX_PATH);
-    singleton = CreateMutexA(NULL, FALSE, "Local\\AndroidPort.singleton");
-    if (singleton && GetLastError() == ERROR_ALREADY_EXISTS) {
-        HWND window = FindWindowA("CompatSurface", NULL);
-        if (window) {
-            ShowWindow(window, SW_RESTORE);
-            SetForegroundWindow(window);
-            if (has_apk) {
-                COPYDATASTRUCT payload;
-                payload.dwData = INSTALL_MSG;
-                payload.cbData = (DWORD) ((wcslen(apk) + 1) * sizeof(wchar_t));
-                payload.lpData = apk;
-                SendMessageA(window, WM_COPYDATA, 0, (LPARAM) &payload);
-            }
-        }
-        return 0;
-    }
-    if (!GetModuleFileNameA(NULL, root, sizeof(root)) || (endPos = strrchr(root, '\\')) == NULL)
-        return 1;
-    *endPos = 0;
-    file_path(run, root, "output\\run");
-    if (GetEnvironmentVariableA("ANDROID_RUN", dest, sizeof(dest)))
-        snprintf(run, sizeof(run), "%s", dest);
-    file_path(logs, root, "output\\logs");
-    file_path(dest, run, "app_process.exe");
-    file_path(srcRef, root, "image\\system\\framework\\framework.jar");
-    if (!file_exists(dest) || !file_exists(srcRef)) {
-        show_error("Android files were not found. Android.exe must be in the project folder, next to the output and image folders.");
+    if (argc > 1 && !strcmp(argv[1], "--settings")) {
+        char prog[PATH_LEN];
+        char *sargv[] = { (char *) "settings", NULL };
+        setup_environment();
+        snprintf(prog, sizeof(prog), "%s/settings", bin64_dir);
+        execv(prog, sargv);
         return 1;
     }
+    if (argc > 1 && (!strcmp(argv[1], "--call") || !strcmp(argv[1], "--hangup"))) {
+        char sock[PATH_LEN], text[256];
+        snprintf(sock, sizeof(sock), "%s/socket/modemd", runtime_dir);
+        if (!strcmp(argv[1], "--call") && argc > 2)
+            snprintf(text, sizeof(text), "call %s%s%s\n", argv[2], argc > 3 ? " " : "", argc > 3 ? argv[3] : "");
+        else
+            snprintf(text, sizeof(text), "hangup\n");
+        if (!send_unix_text(sock, text))
+            show_error("Android is not running. Start AndroidPort first, then try again.");
+        return 0;
+    }
+
+    if (argc > 1) {
+        size_t len = strlen(argv[1]);
+        if (len > 4 && !strcasecmp(argv[1] + len - 4, ".apk") && realpath(argv[1], apk_abs))
+            has_apk = 1;
+    }
+
+    snprintf(lock_path, sizeof(lock_path), "%s/singleton.lock", runtime_dir);
+    lock_fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (lock_fd >= 0 && flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+        char sock[PATH_LEN];
+        snprintf(sock, sizeof(sock), "%s/install.sock", runtime_dir);
+        send_unix_text(sock, has_apk ? apk_abs : "focus");
+        close(lock_fd);
+        return 0;
+    }
+
+    snprintf(check1, sizeof(check1), "%s/app_process", run_dir);
+    snprintf(check2, sizeof(check2), "%s/image/system/framework/framework.jar", app_root);
+    if (!file_exists(check1) || !file_exists(check2)) {
+        show_error("Android files were not found.");
+        return 1;
+    }
+
     setup_environment();
-    SetEnvironmentVariableW(L"ANDROID_INSTALL", has_apk ? apk : NULL);
+    if (has_apk)
+        setenv("ANDROID_INSTALL", apk_abs, 1);
+    else
+        unsetenv("ANDROID_INSTALL");
 
-    power_events[0] = CreateEventA(NULL, TRUE, FALSE, "Local\\AndroidPort.shutdown");
-    power_events[1] = CreateEventA(NULL, TRUE, FALSE, "Local\\AndroidPort.reboot");
-    power_events[2] = CreateEventA(NULL, TRUE, FALSE, "Local\\AndroidPort.recovery");
-    if (!power_events[0] || !power_events[1] || !power_events[2])
-        return 1;
-    test = 0;
     for (;;) {
         if (!prepare_data()) {
-            show_error("Failed to prepare first-boot data (image\\factory).");
+            show_error("Failed to prepare first-boot data.");
             return 1;
         }
         apply_screen();
         write_hardware();
-        write_build_prop();
-        job_object = create_job_object();
-        if (!job_object)
-            return 1;
-        retVal = run_android();
-        stop_job(job_object);
-        SetEnvironmentVariableW(L"ANDROID_INSTALL", NULL);
-        if (retVal == RESULT_REBOOT || retVal == RESULT_RECOVERY) {
-            if (retVal == RESULT_RECOVERY && wipe_requested())
+        write_proc_version();
+        ret = run_android();
+        stop_all_children();
+        unsetenv("ANDROID_INSTALL");
+        if (ret == RESULT_REBOOT || ret == RESULT_RECOVERY) {
+            if (ret == RESULT_RECOVERY && wipe_requested())
                 factory_reset();
-            test = 0;
-        } else if (retVal != RESULT_CRASHED || test++ >= RESTART_LIMIT) {
+            crash_count = 0;
+        } else if (ret != RESULT_CRASHED || crash_count++ >= RESTART_LIMIT) {
             break;
         }
-        Sleep(1500);
+        usleep(1500000);
     }
-    if (retVal == RESULT_SHUTDOWN)
-        retVal = 0;
-    if (retVal)
-        show_error("Android failed to start. Details are in the output\\logs folder.");
-    return retVal;
+
+    if (ret == RESULT_SHUTDOWN)
+        ret = 0;
+    if (ret)
+        show_error("Android failed to start. Check the logs folder.");
+    if (lock_fd >= 0)
+        close(lock_fd);
+    return ret;
 }

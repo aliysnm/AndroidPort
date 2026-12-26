@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <stdint.h>
 #include <sys/resource.h>
 #include <sys/types.h>
@@ -109,7 +110,9 @@ extern "C" int qtaguid_deleteTagData(int tag, uid_t uid)
 
 extern "C" int androidSetThreadPriority(pid_t tid, int prio)
 {
-    return setpriority(PRIO_PROCESS, tid, prio);
+    if (setpriority(PRIO_PROCESS, tid, prio) < 0 && errno != EACCES && errno != EPERM)
+        return -1;
+    return 0;
 }
 
 extern "C" int androidGetThreadPriority(pid_t tid)

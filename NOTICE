@@ -12,3 +12,10 @@ The Android robot is reproduced or modified from work created and shared by Goog
 and used according to terms described in the Creative Commons 3.0 Attribution License.
 Android is a trademark of Google LLC. This project is not affiliated with or
 endorsed by Google.
+
+Linux port
+Copyright 2026 gokayly
+
+Modified and ported to Linux from AndroidPort by aliysnm
+(https://github.com/aliysnm/AndroidPort), licensed under the Apache License,
+Version 2.0.

@@ -1,755 +1,780 @@
-#define WIN32_LEAN_AND_MEAN
-#define UNICODE
-#define _UNICODE
-#include <windows.h>
-#include <windowsx.h>
-#include <shellapi.h>
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/input.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "window_thread.h"
-#include "setup.h"
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+#include <SDL2/SDL.h>
 #include "../android/input.h"
+#include "setup.h"
 #include "view.h"
-#include "../compat/include/private_pipe.h"
+#include "window_thread.h"
 
-#define WM_REFRESH (WM_APP + 1)
-#define WINDOW_STYLE WS_OVERLAPPEDWINDOW
-#define RESIZE_TIMER 1
-#define RESIZE_DELAY 300
-#define MIN_CLIENT 360
-#define EV_SYN_TYPE 0
-#define EV_KEY_TYPE 1
-#define EV_ABS_TYPE 3
-#define ABS_X_CODE 0
-#define ABS_Y_CODE 1
-#define BTN_TOUCH_CODE 0x14a
-#define KEY_BACK_CODE 158
-#define KEY_HOME_CODE 172
-#define KEY_MENU_CODE 139
-#define KEY_RECENTS_CODE 580
-#define KEY_SEARCH_CODE 217
-#define KEY_AUDIO_DOWN 114
-#define KEY_AUDIO_UP 115
-#define KEY_POWER_CODE 116
-#define WHEEL_STEP 96
+static SDL_Window *sdl_win = NULL;
+static SDL_Renderer *sdl_ren = NULL;
+static SDL_Texture *sdl_tex = NULL;
+static int tex_w = 0;
+static int tex_h = 0;
 
-static int screen_w;
-static int screen_h;
-static int phys_w;
-static int phys_h;
-static int start_w;
-static int start_h;
-static RECT screen_frame;
-static volatile LONG screen_orientation;
-static uint32_t *pixelsBuf;
-static size_t pixels_capacity;
-static int pixel_w;
-static int pixel_h;
-static SRWLOCK pixels_lock = SRWLOCK_INIT;
-static HWND window;
-static HANDLE ready;
-static int is_pressed;
-static int showWindow;
+static pthread_mutex_t frame_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t *frame_buf = NULL;
+static int frame_w = 0;
+static int frame_h = 0;
+static int frame_dirty = 0;
 
-static HANDLE entry;
-static HANDLE input_closed;
-static SRWLOCK input_lock = SRWLOCK_INIT;
+static pthread_mutex_t state_lock = PTHREAD_MUTEX_INITIALIZER;
+static int panel_w = 1280;
+static int panel_h = 800;
+static int win_w = 1280;
+static int win_h = 800;
+static int client_w = 1280;
+static int client_h = 800;
+static int screen_w = 1280;
+static int screen_h = 800;
+static int screen_dir = 0;
+static int frame_left = 0;
+static int frame_top = 0;
+static int frame_right = 1280;
+static int frame_bottom = 800;
+static int visible_flag = 1;
+static int fullscreen_flag = 0;
+static int mouse_down = 0;
+static int last_mx = 0;
+static int last_my = 0;
+static uint64_t resize_due_ms = 0;
+static char win_title[128] = "Android";
 
-static HANDLE wheel_event;
-static volatile LONG wheel_vert;
-static volatile LONG wheel_horiz;
-static volatile LONG wheel_pos;
+static void (*redraw_cb)(void) = NULL;
+static void (*resized_cb)(void) = NULL;
 
-static void (*redraw_request)(void);
-static void (*resize_notify)(void);
-static int sizing;
-static int reported_w;
-static int reported_h;
-static int fullscreen;
-static WINDOWPLACEMENT placement = { sizeof(placement) };
+static pthread_mutex_t ready_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ready_cond = PTHREAD_COND_INITIALIZER;
+static int ready_state = 0;
 
-static void send_records(const InputRecord *records, int itemCount)
+static pthread_mutex_t input_lock = PTHREAD_MUTEX_INITIALIZER;
+static int input_client_fd = -1;
+
+static pthread_mutex_t wheel_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t wheel_cond = PTHREAD_COND_INITIALIZER;
+static int wheel_dx = 0;
+static int wheel_dy = 0;
+static int wheel_x = 0;
+static int wheel_y = 0;
+static int stop_all = 0;
+
+static uint64_t now_ms(void)
 {
-    DWORD written = 0;
-    AcquireSRWLockExclusive(&input_lock);
-    if (entry && !WriteFile(entry, records, (DWORD) (itemCount * sizeof(*records)), &written, NULL)) {
-        entry = NULL;
-        SetEvent(input_closed);
-    }
-    ReleaseSRWLockExclusive(&input_lock);
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t) ts.tv_sec * 1000ULL + (uint64_t) (ts.tv_nsec / 1000000L);
 }
 
-static void send_touch(int event, int x, int y)
+static void runtime_dir(char *out, size_t size)
 {
-    InputRecord k[5];
-    int n = 0;
-    int mx = screen_frame.left + x * (screen_frame.right - screen_frame.left) / screen_w;
-    int my = screen_frame.top + y * (screen_frame.bottom - screen_frame.top) / screen_h;
-    switch (screen_orientation) {
-    case 1: x = phys_w - 1 - my; y = mx; break;
-    case 2: x = phys_w - 1 - mx; y = phys_h - 1 - my; break;
-    case 3: x = my; y = phys_h - 1 - mx; break;
-    default: x = mx; y = my; break;
-    }
-    if (event != SWIN_RELEASE) {
-        k[n].devId = INPUT_TOUCH; k[n].kind = EV_ABS_TYPE; k[n].kod = ABS_X_CODE; k[n].val = x; n++;
-        k[n].devId = INPUT_TOUCH; k[n].kind = EV_ABS_TYPE; k[n].kod = ABS_Y_CODE; k[n].val = y; n++;
-    }
-    if (event != SWIN_MOVE) {
-        k[n].devId = INPUT_TOUCH; k[n].kind = EV_KEY_TYPE; k[n].kod = BTN_TOUCH_CODE; k[n].val = event == SWIN_PRESS; n++;
-    }
-    k[n].devId = INPUT_TOUCH; k[n].kind = EV_SYN_TYPE; k[n].kod = 0; k[n].val = 0; n++;
-    send_records(k, n);
+    const char *rt = getenv("ANDROIDPORT_RUNTIME");
+    if (!rt || !*rt)
+        rt = "/tmp/androidport";
+    mkdir(rt, 0700);
+    snprintf(out, size, "%s", rt);
 }
 
-static unsigned char held_keys[1024];
-
-static void send_key(int kod, int pressed)
+static void send_input(int32_t dev, int32_t kind, int32_t code, int32_t val)
 {
-    InputRecord k[2];
-    if (!kod)
-        return;
-    if (kod > 0 && kod < (int) sizeof(held_keys))
-        held_keys[kod] = (unsigned char) pressed;
-    k[0].devId = INPUT_KEYBOARD; k[0].kind = EV_KEY_TYPE; k[0].kod = kod; k[0].val = pressed;
-    k[1].devId = INPUT_KEYBOARD; k[1].kind = EV_SYN_TYPE; k[1].kod = 0; k[1].val = 0;
-    send_records(k, 2);
-}
-
-static DWORD WINAPI input_thread(LPVOID payload)
-{
-    (void) payload;
-    for (;;) {
-        HANDLE pipeHandle = private_pipe(INPUT_PIPE, PIPE_ACCESS_OUTBOUND, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 65536, 0);
-        if (pipeHandle == INVALID_HANDLE_VALUE) {
-            Sleep(500);
-            continue;
+    InputRecord rec;
+    rec.devId = dev;
+    rec.kind = kind;
+    rec.kod = code;
+    rec.val = val;
+    pthread_mutex_lock(&input_lock);
+    if (input_client_fd >= 0) {
+        const unsigned char *p = (const unsigned char *) &rec;
+        size_t left = sizeof(rec);
+        while (left > 0) {
+            ssize_t n = send(input_client_fd, p, left, MSG_NOSIGNAL);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0) {
+                close(input_client_fd);
+                input_client_fd = -1;
+                break;
+            }
+            p += (size_t) n;
+            left -= (size_t) n;
         }
-        if (ConnectNamedPipe(pipeHandle, NULL) || GetLastError() == ERROR_PIPE_CONNECTED) {
-            AcquireSRWLockExclusive(&input_lock);
-            entry = pipeHandle;
-            ResetEvent(input_closed);
-            ReleaseSRWLockExclusive(&input_lock);
-            WaitForSingleObject(input_closed, INFINITE);
-        }
-        CloseHandle(pipeHandle);
     }
-    return 0;
+    pthread_mutex_unlock(&input_lock);
 }
 
-static int clamp(int val, int upper)
+static void send_key_event(int32_t scancode, int pressed)
 {
-    return val < 0 ? 0 : (val >= upper ? upper - 1 : val);
+    send_input(INPUT_KEYBOARD, EV_KEY, scancode, pressed ? 1 : 0);
+    send_input(INPUT_KEYBOARD, EV_SYN, SYN_REPORT, 0);
 }
 
-static DWORD WINAPI wheel_thread(LPVOID payload)
+static void map_touch(int cx, int cy, int *tx, int *ty)
 {
-    (void) payload;
-    for (;;) {
-        LONG vert, horiz, pos;
-        int x, y, hx, hy, i;
-        WaitForSingleObject(wheel_event, INFINITE);
-        vert = InterlockedExchange(&wheel_vert, 0);
-        horiz = InterlockedExchange(&wheel_horiz, 0);
-        if (!vert && !horiz)
-            continue;
-        pos = wheel_pos;
-        x = (int) (pos & 0xffff);
-        y = (int) ((pos >> 16) & 0xffff);
-        hx = x + horiz * (screen_w * 2 / 5) / WHEEL_DELTA;
-        hy = y + vert * WHEEL_STEP / WHEEL_DELTA;
-        send_touch(SWIN_PRESS, x, y);
-        for (i = 1; i <= 8; i++) {
-            Sleep(12);
-            send_touch(SWIN_MOVE, clamp(x + (hx - x) * i / 8, screen_w), clamp(y + (hy - y) * i / 8, screen_h));
+    int cw, ch, sw, sh, dir, fl, ft, fr, fb;
+    View v;
+    float lx, ly, fx, fy, px, py;
+    pthread_mutex_lock(&state_lock);
+    cw = client_w > 0 ? client_w : 1;
+    ch = client_h > 0 ? client_h : 1;
+    sw = screen_w > 0 ? screen_w : 1;
+    sh = screen_h > 0 ? screen_h : 1;
+    dir = screen_dir;
+    fl = frame_left;
+    ft = frame_top;
+    fr = frame_right;
+    fb = frame_bottom;
+    pthread_mutex_unlock(&state_lock);
+    v = view_fit(sw, sh, cw, ch);
+    lx = ((float) cx - v.left) / (v.scale > 0.0f ? v.scale : 1.0f);
+    ly = ((float) cy - v.top) / (v.scale > 0.0f ? v.scale : 1.0f);
+    if (lx < 0.0f) lx = 0.0f;
+    if (ly < 0.0f) ly = 0.0f;
+    if (lx > (float) sw) lx = (float) sw;
+    if (ly > (float) sh) ly = (float) sh;
+    fx = (float) fl + (lx / (float) sw) * (float) (fr - fl);
+    fy = (float) ft + (ly / (float) sh) * (float) (fb - ft);
+    if (dir == 1) {
+        px = (float) panel_w - fy;
+        py = fx;
+    } else if (dir == 2) {
+        px = (float) panel_w - fx;
+        py = (float) panel_h - fy;
+    } else if (dir == 3) {
+        px = fy;
+        py = (float) panel_h - fx;
+    } else {
+        px = fx;
+        py = fy;
+    }
+    if (px < 0.0f) px = 0.0f;
+    if (py < 0.0f) py = 0.0f;
+    if (px >= (float) panel_w) px = (float) (panel_w - 1);
+    if (py >= (float) panel_h) py = (float) (panel_h - 1);
+    *tx = (int) px;
+    *ty = (int) py;
+}
+
+static void send_touch(int cx, int cy, int action)
+{
+    int tx = 0, ty = 0;
+    map_touch(cx, cy, &tx, &ty);
+    send_input(INPUT_TOUCH, EV_ABS, ABS_X, tx);
+    send_input(INPUT_TOUCH, EV_ABS, ABS_Y, ty);
+    if (action == SWIN_PRESS)
+        send_input(INPUT_TOUCH, EV_KEY, BTN_TOUCH, 1);
+    else if (action == SWIN_RELEASE)
+        send_input(INPUT_TOUCH, EV_KEY, BTN_TOUCH, 0);
+    send_input(INPUT_TOUCH, EV_SYN, SYN_REPORT, 0);
+}
+
+static void *input_server_thread(void *arg)
+{
+    char rt[256];
+    char path[108];
+    struct sockaddr_un addr;
+    int srv;
+    (void) arg;
+    runtime_dir(rt, sizeof(rt));
+    snprintf(path, sizeof(path), "%s/%s", rt, INPUT_SOCK_NAME);
+    unlink(path);
+    srv = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (srv < 0)
+        return NULL;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+    if (bind(srv, (struct sockaddr *) &addr, sizeof(addr)) != 0 || listen(srv, 4) != 0) {
+        close(srv);
+        return NULL;
+    }
+    chmod(path, 0600);
+    while (!stop_all) {
+        int cli = accept4(srv, NULL, NULL, SOCK_CLOEXEC);
+        if (cli < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
         }
-        if (!horiz) {
-            for (i = 0; i < 4; i++) {
-                Sleep(20);
-                send_touch(SWIN_MOVE, clamp(hx, screen_w), clamp(hy + (i & 1), screen_h));
+        pthread_mutex_lock(&input_lock);
+        if (input_client_fd >= 0)
+            close(input_client_fd);
+        input_client_fd = cli;
+        pthread_mutex_unlock(&input_lock);
+    }
+    close(srv);
+    return NULL;
+}
+
+static void *install_server_thread(void *arg)
+{
+    char rt[256];
+    char path[108];
+    struct sockaddr_un addr;
+    int srv;
+    (void) arg;
+    runtime_dir(rt, sizeof(rt));
+    snprintf(path, sizeof(path), "%s/install.sock", rt);
+    unlink(path);
+    srv = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (srv < 0)
+        return NULL;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+    if (bind(srv, (struct sockaddr *) &addr, sizeof(addr)) != 0 || listen(srv, 8) != 0) {
+        close(srv);
+        return NULL;
+    }
+    chmod(path, 0600);
+    while (!stop_all) {
+        int cli = accept4(srv, NULL, NULL, SOCK_CLOEXEC);
+        char apk[2048];
+        ssize_t n;
+        if (cli < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        n = recv(cli, apk, sizeof(apk) - 1, 0);
+        close(cli);
+        if (n > 0) {
+            apk[n] = 0;
+            apk[strcspn(apk, "\r\n")] = 0;
+            if (!strcmp(apk, "focus")) {
+                if (sdl_win)
+                    SDL_RaiseWindow(sdl_win);
+            } else if (apk[0]) {
+                start_install(sdl_win, apk);
             }
         }
-        send_touch(SWIN_RELEASE, 0, 0);
-        Sleep(10);
     }
-    return 0;
+    close(srv);
+    return NULL;
 }
 
-static void screen_pos(HWND h, int cx, int cy, int *x, int *y)
+static void *wheel_thread(void *arg)
 {
-    RECT r;
-    View view;
-    GetClientRect(h, &r);
-    if (r.right <= 0 || r.bottom <= 0) {
-        *x = *y = 0;
-        return;
+    (void) arg;
+    for (;;) {
+        int dx, dy, cx, cy, i;
+        pthread_mutex_lock(&wheel_lock);
+        while (!stop_all && wheel_dx == 0 && wheel_dy == 0)
+            pthread_cond_wait(&wheel_cond, &wheel_lock);
+        if (stop_all) {
+            pthread_mutex_unlock(&wheel_lock);
+            return NULL;
+        }
+        dx = wheel_dx;
+        dy = wheel_dy;
+        cx = wheel_x;
+        cy = wheel_y;
+        wheel_dx = 0;
+        wheel_dy = 0;
+        pthread_mutex_unlock(&wheel_lock);
+        send_touch(cx, cy, SWIN_PRESS);
+        for (i = 1; i <= 8; i++) {
+            usleep(8000);
+            send_touch(cx + (dx * i) / 8, cy + (dy * i) / 8, SWIN_MOVE);
+        }
+        usleep(12000);
+        send_touch(cx + dx, cy + dy, SWIN_RELEASE);
     }
-    view = view_fit(r.right, r.bottom, screen_w, screen_h);
-    *x = clamp((int) ((cx - view.left) / view.scale), screen_w);
-    *y = clamp((int) ((cy - view.top) / view.scale), screen_h);
 }
 
-static void redraw(HWND h)
+static void spawn_settings(void)
 {
-    if (redraw_request)
-        redraw_request();
-    else
-        InvalidateRect(h, NULL, FALSE);
-}
-
-static void toggle_fullscreen(HWND h)
-{
-    MONITORINFO monitor = { sizeof(monitor) };
-    LONG visible = GetWindowLongW(h, GWL_STYLE) & WS_VISIBLE;
-    fullscreen = !fullscreen;
-    if (fullscreen) {
-        GetWindowPlacement(h, &placement);
-        GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &monitor);
-        SetWindowLongW(h, GWL_STYLE, WS_POPUP | visible);
-        SetWindowPos(h, HWND_TOP, monitor.rcMonitor.left, monitor.rcMonitor.top, monitor.rcMonitor.right - monitor.rcMonitor.left,
-                     monitor.rcMonitor.bottom - monitor.rcMonitor.top, SWP_FRAMECHANGED);
+    const char *bin64 = getenv("ANDROID_BIN64");
+    char program[2048];
+    pid_t pid;
+    if (bin64 && *bin64) {
+        snprintf(program, sizeof(program), "%s/settings", bin64);
     } else {
-        SetWindowLongW(h, GWL_STYLE, WINDOW_STYLE | visible);
-        SetWindowPlacement(h, &placement);
-        SetWindowPos(h, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+        char exe[2048];
+        char *slash;
+        ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+        if (n <= 0)
+            return;
+        exe[n] = 0;
+        slash = strrchr(exe, '/');
+        if (!slash)
+            return;
+        *slash = 0;
+        snprintf(program, sizeof(program), "%s/settings", exe);
     }
-    redraw(h);
+    pid = fork();
+    if (pid == 0) {
+        char *argv[] = { (char *) "settings", NULL };
+        execv(program, argv);
+        _exit(127);
+    }
 }
 
-static void report_size(HWND h)
+static int sdl_to_evdev(SDL_Scancode sc)
 {
-    char path[MAX_PATH * 2];
+    switch (sc) {
+    case SDL_SCANCODE_ESCAPE: return KEY_BACK;
+    case SDL_SCANCODE_1: return KEY_1;
+    case SDL_SCANCODE_2: return KEY_2;
+    case SDL_SCANCODE_3: return KEY_3;
+    case SDL_SCANCODE_4: return KEY_4;
+    case SDL_SCANCODE_5: return KEY_5;
+    case SDL_SCANCODE_6: return KEY_6;
+    case SDL_SCANCODE_7: return KEY_7;
+    case SDL_SCANCODE_8: return KEY_8;
+    case SDL_SCANCODE_9: return KEY_9;
+    case SDL_SCANCODE_0: return KEY_0;
+    case SDL_SCANCODE_MINUS: return KEY_MINUS;
+    case SDL_SCANCODE_EQUALS: return KEY_EQUAL;
+    case SDL_SCANCODE_BACKSPACE: return KEY_BACKSPACE;
+    case SDL_SCANCODE_TAB: return KEY_TAB;
+    case SDL_SCANCODE_Q: return KEY_Q;
+    case SDL_SCANCODE_W: return KEY_W;
+    case SDL_SCANCODE_E: return KEY_E;
+    case SDL_SCANCODE_R: return KEY_R;
+    case SDL_SCANCODE_T: return KEY_T;
+    case SDL_SCANCODE_Y: return KEY_Y;
+    case SDL_SCANCODE_U: return KEY_U;
+    case SDL_SCANCODE_I: return KEY_I;
+    case SDL_SCANCODE_O: return KEY_O;
+    case SDL_SCANCODE_P: return KEY_P;
+    case SDL_SCANCODE_LEFTBRACKET: return KEY_LEFTBRACE;
+    case SDL_SCANCODE_RIGHTBRACKET: return KEY_RIGHTBRACE;
+    case SDL_SCANCODE_RETURN: return KEY_ENTER;
+    case SDL_SCANCODE_LCTRL: return KEY_LEFTCTRL;
+    case SDL_SCANCODE_A: return KEY_A;
+    case SDL_SCANCODE_S: return KEY_S;
+    case SDL_SCANCODE_D: return KEY_D;
+    case SDL_SCANCODE_F: return KEY_F;
+    case SDL_SCANCODE_G: return KEY_G;
+    case SDL_SCANCODE_H: return KEY_H;
+    case SDL_SCANCODE_J: return KEY_J;
+    case SDL_SCANCODE_K: return KEY_K;
+    case SDL_SCANCODE_L: return KEY_L;
+    case SDL_SCANCODE_SEMICOLON: return KEY_SEMICOLON;
+    case SDL_SCANCODE_APOSTROPHE: return KEY_APOSTROPHE;
+    case SDL_SCANCODE_GRAVE: return KEY_GRAVE;
+    case SDL_SCANCODE_LSHIFT: return KEY_LEFTSHIFT;
+    case SDL_SCANCODE_BACKSLASH: return KEY_BACKSLASH;
+    case SDL_SCANCODE_Z: return KEY_Z;
+    case SDL_SCANCODE_X: return KEY_X;
+    case SDL_SCANCODE_C: return KEY_C;
+    case SDL_SCANCODE_V: return KEY_V;
+    case SDL_SCANCODE_B: return KEY_B;
+    case SDL_SCANCODE_N: return KEY_N;
+    case SDL_SCANCODE_M: return KEY_M;
+    case SDL_SCANCODE_COMMA: return KEY_COMMA;
+    case SDL_SCANCODE_PERIOD: return KEY_DOT;
+    case SDL_SCANCODE_SLASH: return KEY_SLASH;
+    case SDL_SCANCODE_RSHIFT: return KEY_RIGHTSHIFT;
+    case SDL_SCANCODE_LALT: return KEY_LEFTALT;
+    case SDL_SCANCODE_SPACE: return KEY_SPACE;
+    case SDL_SCANCODE_CAPSLOCK: return KEY_CAPSLOCK;
+    case SDL_SCANCODE_F1: return KEY_HOMEPAGE;
+    case SDL_SCANCODE_F2: return KEY_MENU;
+    case SDL_SCANCODE_F3: return 580;
+    case SDL_SCANCODE_F4: return KEY_SEARCH;
+    case SDL_SCANCODE_F9: return KEY_VOLUMEDOWN;
+    case SDL_SCANCODE_F10: return KEY_VOLUMEUP;
+    case SDL_SCANCODE_F12: return KEY_POWER;
+    case SDL_SCANCODE_RCTRL: return KEY_RIGHTCTRL;
+    case SDL_SCANCODE_RALT: return KEY_RIGHTALT;
+    case SDL_SCANCODE_HOME: return KEY_HOME;
+    case SDL_SCANCODE_UP: return KEY_UP;
+    case SDL_SCANCODE_PAGEUP: return KEY_PAGEUP;
+    case SDL_SCANCODE_LEFT: return KEY_LEFT;
+    case SDL_SCANCODE_RIGHT: return KEY_RIGHT;
+    case SDL_SCANCODE_END: return KEY_END;
+    case SDL_SCANCODE_DOWN: return KEY_DOWN;
+    case SDL_SCANCODE_PAGEDOWN: return KEY_PAGEDOWN;
+    case SDL_SCANCODE_INSERT: return KEY_INSERT;
+    case SDL_SCANCODE_DELETE: return KEY_DELETE;
+    case SDL_SCANCODE_KP_ENTER: return KEY_KPENTER;
+    case SDL_SCANCODE_KP_0: return KEY_KP0;
+    case SDL_SCANCODE_KP_1: return KEY_KP1;
+    case SDL_SCANCODE_KP_2: return KEY_KP2;
+    case SDL_SCANCODE_KP_3: return KEY_KP3;
+    case SDL_SCANCODE_KP_4: return KEY_KP4;
+    case SDL_SCANCODE_KP_5: return KEY_KP5;
+    case SDL_SCANCODE_KP_6: return KEY_KP6;
+    case SDL_SCANCODE_KP_7: return KEY_KP7;
+    case SDL_SCANCODE_KP_8: return KEY_KP8;
+    case SDL_SCANCODE_KP_9: return KEY_KP9;
+    default: return 0;
+    }
+}
+
+static void save_screen_size(int w, int h)
+{
     const char *root = getenv("COMPAT_ROOT");
-    RECT r;
+    char path[2048];
     FILE *f;
-    GetClientRect(h, &r);
-    if (IsIconic(h) || r.right <= 0 || r.bottom <= 0 || (r.right == reported_w && r.bottom == reported_h))
+    if (!root || !*root || w < 320 || h < 320)
         return;
-    reported_w = r.right;
-    reported_h = r.bottom;
-    if (root && !fullscreen && !IsZoomed(h)) {
-        snprintf(path, sizeof(path), "%s\\data\\screen.txt", root);
-        f = fopen(path, "wb");
-        if (f) {
-            fprintf(f, "%d %d\n", reported_w, reported_h);
-            fclose(f);
-        }
-    }
-    if (resize_notify)
-        resize_notify();
-}
-
-static void mouse_touch(HWND h, int event, LPARAM l)
-{
-    int x, y;
-    screen_pos(h, GET_X_LPARAM(l), GET_Y_LPARAM(l), &x, &y);
-    send_touch(event, x, y);
-}
-
-static int to_linux_key(WPARAM vk, LPARAM l)
-{
-    int sc = (int) ((l >> 16) & 0xff);
-    int isExtended = (int) ((l >> 24) & 1);
-    switch (vk) {
-    case VK_ESCAPE: case VK_BROWSER_BACK: return KEY_BACK_CODE;
-    case VK_F1: case VK_BROWSER_HOME: return KEY_HOME_CODE;
-    case VK_F2: case VK_APPS: return KEY_MENU_CODE;
-    case VK_F3: return KEY_RECENTS_CODE;
-    case VK_F4: case VK_BROWSER_SEARCH: return KEY_SEARCH_CODE;
-    case VK_F9: case VK_VOLUME_DOWN: return KEY_AUDIO_DOWN;
-    case VK_F10: case VK_VOLUME_UP: return KEY_AUDIO_UP;
-    case VK_F12: return KEY_POWER_CODE;
-    default: break;
-    }
-    if (isExtended) {
-        switch (sc) {
-        case 0x1c: return 96;
-        case 0x1d: return 97;
-        case 0x35: return 98;
-        case 0x38: return 100;
-        case 0x47: return 102;
-        case 0x48: return 103;
-        case 0x49: return 104;
-        case 0x4b: return 105;
-        case 0x4d: return 106;
-        case 0x4f: return 107;
-        case 0x50: return 108;
-        case 0x51: return 109;
-        case 0x52: return 110;
-        case 0x53: return 111;
-        default: return 0;
-        }
-    }
-    return sc >= 1 && sc <= 88 ? sc : 0;
-}
-
-static void release_keys(void)
-{
-    int kod;
-    for (kod = 1; kod < (int) sizeof(held_keys); kod++) {
-        if (held_keys[kod])
-            send_key(kod, 0);
+    snprintf(path, sizeof(path), "%s/data/screen.txt", root);
+    f = fopen(path, "wb");
+    if (f) {
+        fprintf(f, "%d %d\n", w, h);
+        fclose(f);
     }
 }
 
-static void open_settings(void)
+static void present_frame(void)
 {
-    wchar_t path[MAX_PATH], command[MAX_PATH + 4];
-    STARTUPINFOW startup;
-    PROCESS_INFORMATION process;
-    wchar_t *slash;
-    HWND existing = FindWindowW(L"AndroidPortSettings", NULL);
-    release_keys();
-    if (existing) {
-        ShowWindow(existing, SW_RESTORE);
-        SetForegroundWindow(existing);
+    int fw = 0, fh = 0, cw = 0, ch = 0;
+    uint32_t *copy = NULL;
+    if (!sdl_ren)
         return;
+    pthread_mutex_lock(&frame_lock);
+    if (frame_buf && frame_w > 0 && frame_h > 0 && frame_dirty) {
+        size_t bytes = (size_t) frame_w * (size_t) frame_h * 4;
+        copy = (uint32_t *) malloc(bytes);
+        if (copy) {
+            memcpy(copy, frame_buf, bytes);
+            fw = frame_w;
+            fh = frame_h;
+            frame_dirty = 0;
+        }
     }
-    if (!GetModuleFileNameW(NULL, path, MAX_PATH))
-        return;
-    slash = wcsrchr(path, L'\\');
-    if (!slash || slash - path + 16 > MAX_PATH)
-        return;
-    wcscpy(slash + 1, L"settings.exe");
-    _snwprintf(command, MAX_PATH + 4, L"\"%ls\"", path);
-    command[MAX_PATH + 3] = 0;
-    memset(&startup, 0, sizeof(startup));
-    startup.cb = sizeof(startup);
-    if (CreateProcessW(path, command, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &process)) {
-        CloseHandle(process.hThread);
-        CloseHandle(process.hProcess);
+    pthread_mutex_unlock(&frame_lock);
+    if (copy) {
+        if (!sdl_tex || tex_w != fw || tex_h != fh) {
+            if (sdl_tex)
+                SDL_DestroyTexture(sdl_tex);
+            sdl_tex = SDL_CreateTexture(sdl_ren, SDL_PIXELFORMAT_ABGR8888, SDL_TEXTUREACCESS_STREAMING, fw, fh);
+            tex_w = fw;
+            tex_h = fh;
+        }
+        if (sdl_tex)
+            SDL_UpdateTexture(sdl_tex, NULL, copy, fw * 4);
+        free(copy);
+    }
+    if (sdl_tex && tex_w > 0 && tex_h > 0) {
+        SDL_Rect dst;
+        View v;
+        SDL_GetWindowSize(sdl_win, &cw, &ch);
+        v = view_fit(tex_w, tex_h, cw, ch);
+        dst.x = (int) v.left;
+        dst.y = (int) v.top;
+        dst.w = (int) ((float) tex_w * v.scale);
+        dst.h = (int) ((float) tex_h * v.scale);
+        SDL_SetRenderDrawColor(sdl_ren, 0, 0, 0, 255);
+        SDL_RenderClear(sdl_ren);
+        SDL_RenderCopy(sdl_ren, sdl_tex, NULL, &dst);
+        SDL_RenderPresent(sdl_ren);
     }
 }
 
-static int is_altgr_ctrl(HWND h, WPARAM w, LPARAM l)
+static void *window_loop(void *arg)
 {
-    MSG nextItem;
-    if (w != VK_CONTROL || (l & (1 << 24)))
-        return 0;
-    if (!PeekMessageW(&nextItem, h, WM_KEYFIRST, WM_KEYLAST, PM_NOREMOVE))
-        return 0;
-    return nextItem.wParam == VK_MENU && (nextItem.lParam & (1 << 24)) && nextItem.time == (DWORD) GetMessageTime();
-}
-
-static void window_rect(RECT *pos)
-{
-    RECT field, wsFrame;
-    int w, h, max_w, max_h, x, y, breadth, span;
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &field, 0);
-    memset(&wsFrame, 0, sizeof(wsFrame));
-    AdjustWindowRect(&wsFrame, WINDOW_STYLE, FALSE);
-    max_w = wsFrame.right - wsFrame.left;
-    max_h = wsFrame.bottom - wsFrame.top;
-    breadth = start_w;
-    span = start_h;
-    w = breadth;
-    h = span;
-    if (h > field.bottom - field.top - max_h) {
-        h = field.bottom - field.top - max_h;
-        w = h * breadth / span;
+    Uint32 flags = SDL_WINDOW_RESIZABLE | (visible_flag ? SDL_WINDOW_SHOWN : SDL_WINDOW_HIDDEN);
+    const char *init_apk = getenv("ANDROID_INSTALL");
+    (void) arg;
+    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+        pthread_mutex_lock(&ready_lock);
+        ready_state = -1;
+        pthread_cond_signal(&ready_cond);
+        pthread_mutex_unlock(&ready_lock);
+        return NULL;
     }
-    if (w > field.right - field.left - max_w) {
-        w = field.right - field.left - max_w;
-        h = w * span / breadth;
+    sdl_win = SDL_CreateWindow(win_title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, win_w, win_h, flags);
+    if (!sdl_win) {
+        SDL_Quit();
+        pthread_mutex_lock(&ready_lock);
+        ready_state = -1;
+        pthread_cond_signal(&ready_cond);
+        pthread_mutex_unlock(&ready_lock);
+        return NULL;
     }
-    x = field.left + (field.right - field.left - w - max_w) / 2;
-    y = field.top + (field.bottom - field.top - h - max_h) / 2;
-    pos->left = x > field.left ? x : field.left;
-    pos->top = y > field.top ? y : field.top;
-    pos->right = w + max_w;
-    pos->bottom = h + max_h;
-}
-
-static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l)
-{
-    switch (m) {
-    case WM_SIZE:
-        redraw(h);
-        if (!sizing && w != SIZE_MINIMIZED)
-            SetTimer(h, RESIZE_TIMER, RESIZE_DELAY, NULL);
-        return 0;
-    case WM_ENTERSIZEMOVE:
-        sizing = 1;
-        KillTimer(h, RESIZE_TIMER);
-        return 0;
-    case WM_EXITSIZEMOVE:
-        sizing = 0;
-        report_size(h);
-        return 0;
-    case WM_TIMER:
-        if (w == RESIZE_TIMER) {
-            KillTimer(h, RESIZE_TIMER);
-            report_size(h);
-        }
-        return 0;
-    case WM_GETMINMAXINFO: {
-        MINMAXINFO *limits = (MINMAXINFO *) l;
-        RECT border = { 0, 0, MIN_CLIENT, MIN_CLIENT };
-        AdjustWindowRect(&border, WINDOW_STYLE, FALSE);
-        limits->ptMinTrackSize.x = border.right - border.left;
-        limits->ptMinTrackSize.y = border.bottom - border.top;
-        return 0;
-    }
-    case WM_PAINT: {
-        PAINTSTRUCT ps;
-        BITMAPINFO info;
-        RECT r;
-        HDC dc;
-        View view;
-        int width, height;
-        if (redraw_request) {
-            ValidateRect(h, NULL);
-            redraw_request();
-            return 0;
-        }
-        dc = BeginPaint(h, &ps);
-        GetClientRect(h, &r);
-        memset(&info, 0, sizeof(info));
-        info.bmiHeader.biSize = sizeof(info.bmiHeader);
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        info.bmiHeader.biCompression = BI_RGB;
-        AcquireSRWLockShared(&pixels_lock);
-        info.bmiHeader.biWidth = pixel_w;
-        info.bmiHeader.biHeight = -pixel_h;
-        if (!pixelsBuf) {
-            FillRect(dc, &r, (HBRUSH) GetStockObject(BLACK_BRUSH));
-        } else if (r.right == pixel_w && r.bottom == pixel_h) {
-            SetDIBitsToDevice(dc, 0, 0, pixel_w, pixel_h, 0, 0, 0, pixel_h, pixelsBuf, &info, DIB_RGB_COLORS);
-        } else {
-            view = view_fit(r.right, r.bottom, pixel_w, pixel_h);
-            width = (int) (pixel_w * view.scale);
-            height = (int) (pixel_h * view.scale);
-            SetStretchBltMode(dc, HALFTONE);
-            SetBrushOrgEx(dc, 0, 0, NULL);
-            StretchDIBits(dc, (int) view.left, (int) view.top, width, height, 0, 0, pixel_w, pixel_h, pixelsBuf, &info, DIB_RGB_COLORS, SRCCOPY);
-            ExcludeClipRect(dc, (int) view.left, (int) view.top, (int) view.left + width, (int) view.top + height);
-            FillRect(dc, &r, (HBRUSH) GetStockObject(BLACK_BRUSH));
-        }
-        ReleaseSRWLockShared(&pixels_lock);
-        EndPaint(h, &ps);
-        return 0;
-    }
-    case WM_LBUTTONDOWN:
-        is_pressed = 1;
-        SetCapture(h);
-        mouse_touch(h, SWIN_PRESS, l);
-        return 0;
-    case WM_MOUSEMOVE:
-        if (is_pressed)
-            mouse_touch(h, SWIN_MOVE, l);
-        return 0;
-    case WM_LBUTTONUP:
-        if (is_pressed) {
-            is_pressed = 0;
-            ReleaseCapture();
-            mouse_touch(h, SWIN_MOVE, l);
-            mouse_touch(h, SWIN_RELEASE, l);
-        }
-        return 0;
-    case WM_CAPTURECHANGED:
-        if (is_pressed) {
-            is_pressed = 0;
-            send_touch(SWIN_RELEASE, 0, 0);
-        }
-        return 0;
-    case WM_RBUTTONDOWN:
-        send_key(KEY_BACK_CODE, 1);
-        return 0;
-    case WM_RBUTTONUP:
-        send_key(KEY_BACK_CODE, 0);
-        return 0;
-    case WM_MBUTTONDOWN:
-        send_key(KEY_HOME_CODE, 1);
-        return 0;
-    case WM_MBUTTONUP:
-        send_key(KEY_HOME_CODE, 0);
-        return 0;
-    case WM_MOUSEWHEEL:
-    case WM_MOUSEHWHEEL: {
-        POINT p;
-        int x, y;
-        p.x = GET_X_LPARAM(l);
-        p.y = GET_Y_LPARAM(l);
-        ScreenToClient(h, &p);
-        screen_pos(h, p.x, p.y, &x, &y);
-        if (is_pressed)
-            return 0;
-        InterlockedExchange(&wheel_pos, (LONG) (x | (y << 16)));
-        if (m == WM_MOUSEHWHEEL)
-            InterlockedExchangeAdd(&wheel_horiz, -GET_WHEEL_DELTA_WPARAM(w));
-        else if (GET_KEYSTATE_WPARAM(w) & MK_SHIFT)
-            InterlockedExchangeAdd(&wheel_horiz, GET_WHEEL_DELTA_WPARAM(w));
-        else
-            InterlockedExchangeAdd(&wheel_vert, GET_WHEEL_DELTA_WPARAM(w));
-        SetEvent(wheel_event);
-        return 0;
-    }
-    case WM_KEYDOWN:
-    case WM_SYSKEYDOWN:
-        if (w == VK_F4 && (GetKeyState(VK_MENU) & 0x8000))
-            break;
-        if (w == VK_F11 || (w == VK_RETURN && (GetKeyState(VK_MENU) & 0x8000))) {
-            if (!(l & (1 << 30)))
-                toggle_fullscreen(h);
-            return 0;
-        }
-        if (w == 'S' && (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_SHIFT) & 0x8000)
-            && !(GetKeyState(VK_MENU) & 0x8000)) {
-            if (!(l & (1 << 30)))
-                open_settings();
-            return 0;
-        }
-        if (!(l & (1 << 30)) && !is_altgr_ctrl(h, w, l))
-            send_key(to_linux_key(w, l), 1);
-        return 0;
-    case WM_KEYUP:
-    case WM_SYSKEYUP:
-        if (w == VK_F11)
-            return 0;
-        send_key(to_linux_key(w, l), 0);
-        return 0;
-    case WM_KILLFOCUS:
-        release_keys();
-        break;
-    case WM_DROPFILES: {
-        HDROP dropped = (HDROP) w;
-        UINT i, itemCount = DragQueryFileW(dropped, 0xffffffff, NULL, 0);
-        wchar_t file_path[MAX_PATH];
-        for (i = 0; i < itemCount; i++) {
-            if (DragQueryFileW(dropped, i, file_path, MAX_PATH))
-                start_install(h, file_path);
-        }
-        DragFinish(dropped);
-        return 0;
-    }
-    case WM_COPYDATA: {
-        const COPYDATASTRUCT *clientSock = (const COPYDATASTRUCT *) l;
-        wchar_t file_path[MAX_PATH];
-        if (clientSock->dwData != INSTALL_MSG || clientSock->cbData < sizeof(wchar_t) || clientSock->cbData > sizeof(file_path))
-            return FALSE;
-        memcpy(file_path, clientSock->lpData, clientSock->cbData);
-        file_path[clientSock->cbData / sizeof(wchar_t) - 1] = 0;
-        start_install(h, file_path);
-        return TRUE;
-    }
-    case WM_REFRESH:
-        InvalidateRect(h, NULL, FALSE);
-        return 0;
-    case WM_ERASEBKGND:
-        return 1;
-    case WM_DESTROY:
-        PostQuitMessage(0);
-        ExitProcess(0);
-        return 0;
-    }
-    return DefWindowProcW(h, m, w, l);
-}
-
-static DWORD WINAPI window_thread(LPVOID payload)
-{
-    WNDCLASSW clsRef;
-    RECT pos;
-    MSG message;
-    const wchar_t *title = (const wchar_t *) payload;
-    SetProcessDPIAware();
-    memset(&clsRef, 0, sizeof(clsRef));
-    clsRef.lpfnWndProc = wnd_proc;
-    clsRef.hInstance = GetModuleHandleW(NULL);
-    clsRef.hCursor = LoadCursor(NULL, IDC_ARROW);
-    clsRef.hIcon = LoadIconW(clsRef.hInstance, MAKEINTRESOURCEW(1));
-    clsRef.lpszClassName = L"CompatSurface";
-    RegisterClassW(&clsRef);
-    window_rect(&pos);
-    window = CreateWindowExW(0, clsRef.lpszClassName, title, WINDOW_STYLE | (showWindow ? WS_VISIBLE : 0),
-                              pos.left, pos.top, pos.right, pos.bottom, NULL, NULL, clsRef.hInstance, NULL);
-    SetEvent(ready);
-    if (!window)
-        return 1;
-    DragAcceptFiles(window, TRUE);
+    SDL_SetWindowMinimumSize(sdl_win, 320, 320);
+    sdl_ren = SDL_CreateRenderer(sdl_win, -1, SDL_RENDERER_ACCELERATED);
+    if (!sdl_ren)
+        sdl_ren = SDL_CreateRenderer(sdl_win, -1, SDL_RENDERER_SOFTWARE);
+    SDL_EventState(SDL_DROPFILE, SDL_ENABLE);
     {
-        wchar_t file_path[MAX_PATH];
-        DWORD span = GetEnvironmentVariableW(L"ANDROID_INSTALL", file_path, MAX_PATH);
-        if (span && span < MAX_PATH)
-            start_install(window, file_path);
+        int cw = win_w, ch = win_h;
+        SDL_GetWindowSize(sdl_win, &cw, &ch);
+        pthread_mutex_lock(&state_lock);
+        client_w = cw;
+        client_h = ch;
+        pthread_mutex_unlock(&state_lock);
     }
-    while (GetMessageW(&message, NULL, 0, 0) > 0)
-        DispatchMessageW(&message);
-    return 0;
-}
+    pthread_mutex_lock(&ready_lock);
+    ready_state = 1;
+    pthread_cond_signal(&ready_cond);
+    pthread_mutex_unlock(&ready_lock);
 
-static void write_kcm_char(FILE *f, const char *properties, wchar_t c)
-{
-    if (c >= 32)
-        fprintf(f, "    %s: '\\u%04x'\n", properties, (unsigned) c);
-}
+    if (init_apk && *init_apk)
+        start_install(sdl_win, init_apk);
 
-static wchar_t key_to_char(HKL kbdLayout, UINT sc, int shift, int caps, int altgr)
-{
-    BYTE status[256];
-    wchar_t textStr[8];
-    int n;
-    UINT vk = MapVirtualKeyExW(sc, MAPVK_VSC_TO_VK_EX, kbdLayout);
-    if (!vk)
-        return 0;
-    memset(status, 0, sizeof(status));
-    if (shift)
-        status[VK_SHIFT] = 0x80;
-    if (caps)
-        status[VK_CAPITAL] = 0x01;
-    if (altgr) {
-        status[VK_CONTROL] = 0x80;
-        status[VK_MENU] = 0x80;
+    for (;;) {
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_QUIT) {
+                stop_all = 1;
+                _exit(0);
+            } else if (ev.type == SDL_WINDOWEVENT) {
+                if (ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED || ev.window.event == SDL_WINDOWEVENT_RESIZED) {
+                    int cw = ev.window.data1;
+                    int ch = ev.window.data2;
+                    pthread_mutex_lock(&state_lock);
+                    client_w = cw;
+                    client_h = ch;
+                    resize_due_ms = now_ms() + 300;
+                    pthread_mutex_unlock(&state_lock);
+                    if (redraw_cb)
+                        redraw_cb();
+                    present_frame();
+                } else if (ev.window.event == SDL_WINDOWEVENT_EXPOSED) {
+                    present_frame();
+                }
+            } else if (ev.type == SDL_MOUSEBUTTONDOWN) {
+                if (ev.button.button == SDL_BUTTON_LEFT) {
+                    mouse_down = 1;
+                    last_mx = ev.button.x;
+                    last_my = ev.button.y;
+                    send_touch(last_mx, last_my, SWIN_PRESS);
+                } else if (ev.button.button == SDL_BUTTON_RIGHT) {
+                    send_key_event(KEY_BACK, 1);
+                } else if (ev.button.button == SDL_BUTTON_MIDDLE) {
+                    send_key_event(KEY_HOMEPAGE, 1);
+                }
+            } else if (ev.type == SDL_MOUSEBUTTONUP) {
+                if (ev.button.button == SDL_BUTTON_LEFT && mouse_down) {
+                    mouse_down = 0;
+                    last_mx = ev.button.x;
+                    last_my = ev.button.y;
+                    send_touch(last_mx, last_my, SWIN_RELEASE);
+                } else if (ev.button.button == SDL_BUTTON_RIGHT) {
+                    send_key_event(KEY_BACK, 0);
+                } else if (ev.button.button == SDL_BUTTON_MIDDLE) {
+                    send_key_event(KEY_HOMEPAGE, 0);
+                }
+            } else if (ev.type == SDL_MOUSEMOTION) {
+                last_mx = ev.motion.x;
+                last_my = ev.motion.y;
+                if (mouse_down)
+                    send_touch(last_mx, last_my, SWIN_MOVE);
+            } else if (ev.type == SDL_MOUSEWHEEL) {
+                SDL_Keymod mod = SDL_GetModState();
+                int step = 120;
+                pthread_mutex_lock(&wheel_lock);
+                wheel_x = last_mx;
+                wheel_y = last_my;
+                if (mod & KMOD_SHIFT)
+                    wheel_dx += ev.wheel.y * step;
+                else {
+                    wheel_dx -= ev.wheel.x * step;
+                    wheel_dy += ev.wheel.y * step;
+                }
+                pthread_cond_signal(&wheel_cond);
+                pthread_mutex_unlock(&wheel_lock);
+            } else if (ev.type == SDL_KEYDOWN || ev.type == SDL_KEYUP) {
+                int pressed = (ev.type == SDL_KEYDOWN);
+                SDL_Keymod mod = SDL_GetModState();
+                if (pressed && !ev.key.repeat &&
+                    (ev.key.keysym.scancode == SDL_SCANCODE_F11 ||
+                     (ev.key.keysym.scancode == SDL_SCANCODE_RETURN && (mod & KMOD_ALT)))) {
+                    fullscreen_flag = !fullscreen_flag;
+                    SDL_SetWindowFullscreen(sdl_win, fullscreen_flag ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+                    continue;
+                }
+                if (pressed && !ev.key.repeat && ev.key.keysym.scancode == SDL_SCANCODE_S &&
+                    (mod & KMOD_CTRL) && (mod & KMOD_SHIFT)) {
+                    spawn_settings();
+                    continue;
+                }
+                if (!ev.key.repeat || ev.key.keysym.scancode != SDL_SCANCODE_F12) {
+                    int code = sdl_to_evdev(ev.key.keysym.scancode);
+                    if (code)
+                        send_key_event(code, pressed);
+                }
+            } else if (ev.type == SDL_DROPFILE) {
+                if (ev.drop.file) {
+                    start_install(sdl_win, ev.drop.file);
+                    SDL_free(ev.drop.file);
+                }
+            }
+        }
+        {
+            uint64_t due = 0;
+            int cw = 0, ch = 0;
+            pthread_mutex_lock(&state_lock);
+            if (resize_due_ms && now_ms() >= resize_due_ms) {
+                due = resize_due_ms;
+                resize_due_ms = 0;
+                cw = client_w;
+                ch = client_h;
+            }
+            pthread_mutex_unlock(&state_lock);
+            if (due) {
+                save_screen_size(cw, ch);
+                if (resized_cb)
+                    resized_cb();
+            }
+        }
+        present_frame();
+        usleep(8000);
     }
-    n = ToUnicodeEx(vk, sc, status, textStr, 8, 4, kbdLayout);
-    return n != 0 ? textStr[0] : 0;
+    return NULL;
 }
 
-static void write_kcm_file(void)
+int swin_start(int pw, int ph, int ww, int wh, const wchar_t *title, int isVisible)
 {
-    static const struct { UINT sc; const char *itemName; } key_table[] = {
-        { 41, "GRAVE" }, { 2, "1" }, { 3, "2" }, { 4, "3" }, { 5, "4" }, { 6, "5" }, { 7, "6" }, { 8, "7" }, { 9, "8" },
-        { 10, "9" }, { 11, "0" }, { 12, "MINUS" }, { 13, "EQUALS" }, { 16, "Q" }, { 17, "W" }, { 18, "E" }, { 19, "R" },
-        { 20, "T" }, { 21, "Y" }, { 22, "U" }, { 23, "I" }, { 24, "O" }, { 25, "P" }, { 26, "LEFT_BRACKET" },
-        { 27, "RIGHT_BRACKET" }, { 30, "A" }, { 31, "S" }, { 32, "D" }, { 33, "F" }, { 34, "G" }, { 35, "H" },
-        { 36, "J" }, { 37, "K" }, { 38, "L" }, { 39, "SEMICOLON" }, { 40, "APOSTROPHE" }, { 43, "BACKSLASH" },
-        { 86, "PLUS" }, { 44, "Z" }, { 45, "X" }, { 46, "C" }, { 47, "V" }, { 48, "B" }, { 49, "N" }, { 50, "M" },
-        { 51, "COMMA" }, { 52, "PERIOD" }, { 53, "SLASH" }
-    };
-    char file_path[MAX_PATH * 2];
-    const char *root = getenv("COMPAT_ROOT");
-    HKL kbdLayout = GetKeyboardLayout(0);
-    FILE *f;
-    unsigned int i;
-    if (!root)
-        return;
-    snprintf(file_path, sizeof(file_path), "%s\\data\\system\\window.kcm", root);
-    f = fopen(file_path, "wb");
-    if (!f)
-        return;
-    fprintf(f, "type OVERLAY\n\nmap key 86 PLUS\n");
-    for (i = 0; i < sizeof(key_table) / sizeof(key_table[0]); i++) {
-        wchar_t baseChar = key_to_char(kbdLayout, key_table[i].sc, 0, 0, 0);
-        wchar_t grown = key_to_char(kbdLayout, key_table[i].sc, 1, 0, 0);
-        wchar_t labelChar = baseChar;
-        if (baseChar < 32)
-            continue;
-        CharUpperBuffW(&labelChar, 1);
-        fprintf(f, "\nkey %s {\n", key_table[i].itemName);
-        write_kcm_char(f, "label", labelChar);
-        write_kcm_char(f, "number", baseChar);
-        write_kcm_char(f, "base", baseChar);
-        write_kcm_char(f, "shift", grown);
-        write_kcm_char(f, "capslock", key_to_char(kbdLayout, key_table[i].sc, 0, 1, 0));
-        write_kcm_char(f, "shift+capslock", key_to_char(kbdLayout, key_table[i].sc, 1, 1, 0));
-        write_kcm_char(f, "ralt", key_to_char(kbdLayout, key_table[i].sc, 0, 0, 1));
-        fprintf(f, "}\n");
-    }
-    fclose(f);
-}
-
-int swin_start(int panel_width, int panel_height, int window_width, int window_height, const wchar_t *title, int isVisible)
-{
-    screen_w = phys_w = panel_width;
-    screen_h = phys_h = panel_height;
-    start_w = window_width;
-    start_h = window_height;
-    SetRect(&screen_frame, 0, 0, panel_width, panel_height);
-    showWindow = isVisible;
-    write_kcm_file();
-    ready = CreateEventW(NULL, TRUE, FALSE, NULL);
-    input_closed = CreateEventW(NULL, TRUE, FALSE, NULL);
-    wheel_event = CreateEventW(NULL, FALSE, FALSE, NULL);
-    if (!CreateThread(NULL, 0, input_thread, NULL, 0, NULL) || !CreateThread(NULL, 0, wheel_thread, NULL, 0, NULL)
-        || !CreateThread(NULL, 0, window_thread, (LPVOID) title, 0, NULL))
+    pthread_t t_win, t_in, t_wheel, t_inst;
+    panel_w = pw > 0 ? pw : 1280;
+    panel_h = ph > 0 ? ph : 800;
+    win_w = ww > 0 ? ww : panel_w;
+    win_h = wh > 0 ? wh : panel_h;
+    client_w = win_w;
+    client_h = win_h;
+    screen_w = panel_w;
+    screen_h = panel_h;
+    frame_right = panel_w;
+    frame_bottom = panel_h;
+    visible_flag = isVisible;
+    if (title)
+        wcstombs(win_title, title, sizeof(win_title) - 1);
+    pthread_create(&t_in, NULL, input_server_thread, NULL);
+    pthread_detach(t_in);
+    pthread_create(&t_inst, NULL, install_server_thread, NULL);
+    pthread_detach(t_inst);
+    pthread_create(&t_wheel, NULL, wheel_thread, NULL);
+    pthread_detach(t_wheel);
+    if (pthread_create(&t_win, NULL, window_loop, NULL) != 0)
         return -1;
-    WaitForSingleObject(ready, 5000);
-    return 0;
+    pthread_detach(t_win);
+    pthread_mutex_lock(&ready_lock);
+    while (ready_state == 0)
+        pthread_cond_wait(&ready_cond, &ready_lock);
+    pthread_mutex_unlock(&ready_lock);
+    return ready_state > 0 ? 0 : -1;
 }
 
 void swin_show(const uint32_t *rgba, int widthPx, int heightPx)
 {
-    size_t i, n = (size_t) widthPx * heightPx;
-    AcquireSRWLockExclusive(&pixels_lock);
-    if (n > pixels_capacity) {
-        uint32_t *grown = (uint32_t *) realloc(pixelsBuf, n * 4);
-        if (!grown) {
-            ReleaseSRWLockExclusive(&pixels_lock);
-            return;
-        }
-        pixelsBuf = grown;
-        pixels_capacity = n;
+    size_t bytes;
+    if (!rgba || widthPx <= 0 || heightPx <= 0)
+        return;
+    bytes = (size_t) widthPx * (size_t) heightPx * 4;
+    pthread_mutex_lock(&frame_lock);
+    if (!frame_buf || frame_w != widthPx || frame_h != heightPx) {
+        free(frame_buf);
+        frame_buf = (uint32_t *) malloc(bytes);
+        frame_w = widthPx;
+        frame_h = heightPx;
     }
-    pixel_w = widthPx;
-    pixel_h = heightPx;
-    for (i = 0; i < n; i++) {
-        uint32_t p = rgba[i];
-        pixelsBuf[i] = (p & 0xff00ff00u) | ((p & 0xff) << 16) | ((p >> 16) & 0xff);
+    if (frame_buf) {
+        memcpy(frame_buf, rgba, bytes);
+        frame_dirty = 1;
     }
-    ReleaseSRWLockExclusive(&pixels_lock);
-    if (window)
-        PostMessageW(window, WM_REFRESH, 0, 0);
-}
-
-HWND yp_window(void)
-{
-    return window;
-}
-
-void yp_set_redraw(void (*request)(void))
-{
-    redraw_request = request;
-}
-
-void yp_set_resized(void (*notify)(void))
-{
-    resize_notify = notify;
-}
-
-void yp_client_size(int *width, int *height)
-{
-    RECT r = { 0, 0, 0, 0 };
-    GetClientRect(window, &r);
-    *width = r.right;
-    *height = r.bottom;
-}
-
-void yp_set_screen(int width, int height, int direction, int left, int top, int right, int bottom)
-{
-    screen_w = width;
-    screen_h = height;
-    SetRect(&screen_frame, left, top, right, bottom);
-    InterlockedExchange(&screen_orientation, direction);
+    pthread_mutex_unlock(&frame_lock);
 }
 
 int swin_save(const char *file_path)
 {
-    BITMAPFILEHEADER file_ops;
-    BITMAPINFOHEADER info;
-    HANDLE h;
-    DWORD written;
-    DWORD span;
-    h = CreateFileA(file_path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h == INVALID_HANDLE_VALUE)
-        return -1;
-    memset(&file_ops, 0, sizeof(file_ops));
-    memset(&info, 0, sizeof(info));
-    AcquireSRWLockShared(&pixels_lock);
-    span = (DWORD) pixel_w * pixel_h * 4;
-    file_ops.bfType = 0x4D42;
-    file_ops.bfOffBits = sizeof(file_ops) + sizeof(info);
-    file_ops.bfSize = file_ops.bfOffBits + span;
-    info.biSize = sizeof(info);
-    info.biWidth = pixel_w;
-    info.biHeight = -pixel_h;
-    info.biPlanes = 1;
-    info.biBitCount = 32;
-    WriteFile(h, &file_ops, sizeof(file_ops), &written, NULL);
-    WriteFile(h, &info, sizeof(info), &written, NULL);
-    WriteFile(h, pixelsBuf, span, &written, NULL);
-    ReleaseSRWLockShared(&pixels_lock);
-    CloseHandle(h);
-    return 0;
+    FILE *f;
+    uint32_t *copy;
+    int w, h, y, x;
+    unsigned char hdr[54];
+    size_t img_size;
+    if (!file_path)
+        return 0;
+    pthread_mutex_lock(&frame_lock);
+    if (!frame_buf || frame_w <= 0 || frame_h <= 0) {
+        pthread_mutex_unlock(&frame_lock);
+        return 0;
+    }
+    w = frame_w;
+    h = frame_h;
+    copy = (uint32_t *) malloc((size_t) w * (size_t) h * 4);
+    if (copy)
+        memcpy(copy, frame_buf, (size_t) w * (size_t) h * 4);
+    pthread_mutex_unlock(&frame_lock);
+    if (!copy)
+        return 0;
+    f = fopen(file_path, "wb");
+    if (!f) {
+        free(copy);
+        return 0;
+    }
+    img_size = (size_t) w * (size_t) h * 4;
+    memset(hdr, 0, sizeof(hdr));
+    hdr[0] = 'B';
+    hdr[1] = 'M';
+    {
+        uint32_t fsize = (uint32_t) (54 + img_size);
+        uint32_t off = 54;
+        uint32_t dib = 40;
+        int32_t bw = w;
+        int32_t bh = -h;
+        uint16_t planes = 1;
+        uint16_t bpp = 32;
+        memcpy(hdr + 2, &fsize, 4);
+        memcpy(hdr + 10, &off, 4);
+        memcpy(hdr + 14, &dib, 4);
+        memcpy(hdr + 18, &bw, 4);
+        memcpy(hdr + 22, &bh, 4);
+        memcpy(hdr + 26, &planes, 2);
+        memcpy(hdr + 28, &bpp, 2);
+    }
+    fwrite(hdr, 1, 54, f);
+    for (y = 0; y < h; y++) {
+        for (x = 0; x < w; x++) {
+            uint32_t p = copy[y * w + x];
+            unsigned char bgra[4] = { (unsigned char) ((p >> 16) & 0xff), (unsigned char) ((p >> 8) & 0xff),
+                                      (unsigned char) (p & 0xff), (unsigned char) ((p >> 24) & 0xff) };
+            fwrite(bgra, 1, 4, f);
+        }
+    }
+    fclose(f);
+    free(copy);
+    return 1;
+}
+
+void *yp_window(void)
+{
+    return sdl_win;
+}
+
+void yp_set_redraw(void (*request)(void))
+{
+    redraw_cb = request;
+}
+
+void yp_set_resized(void (*notify)(void))
+{
+    resized_cb = notify;
+}
+
+void yp_client_size(int *width, int *height)
+{
+    pthread_mutex_lock(&state_lock);
+    if (width) *width = client_w;
+    if (height) *height = client_h;
+    pthread_mutex_unlock(&state_lock);
+}
+
+void yp_set_screen(int width, int height, int direction, int left, int top, int right, int bottom)
+{
+    pthread_mutex_lock(&state_lock);
+    screen_w = width > 0 ? width : panel_w;
+    screen_h = height > 0 ? height : panel_h;
+    screen_dir = direction;
+    frame_left = left;
+    frame_top = top;
+    frame_right = right > left ? right : screen_w;
+    frame_bottom = bottom > top ? bottom : screen_h;
+    pthread_mutex_unlock(&state_lock);
 }

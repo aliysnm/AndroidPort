@@ -1,427 +1,193 @@
-#include <windows.h>
-#include <mmsystem.h>
-#include <process.h>
-#include <mfapi.h>
-#include <mfidl.h>
-#include <mfreadwrite.h>
-#include <mferror.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <wchar.h>
+#include <time.h>
+#include <unistd.h>
 #include "recorder.h"
 
-namespace {
-
-const int AUDIO_RATE = 44100;
-const int AUDIO_BUFFERS = 96;
-const int AUDIO_BUFFER_FRAMES = 1024;
-
-template <class T> void release(T*& object)
-{
-    if (object) {
-        object->Release();
-        object = NULL;
-    }
-}
-
-struct Microphone {
-    HWAVEIN device;
-    WAVEHDR headers[AUDIO_BUFFERS];
-    int16_t samples[AUDIO_BUFFERS][AUDIO_BUFFER_FRAMES];
-    int next;
-};
-
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libswscale/swscale.h>
 }
 
 struct Recorder {
-    CRITICAL_SECTION lock;
-    HANDLE wake;
-    HANDLE started;
-    HANDLE thread;
-    volatile LONG stop;
-    volatile LONG amplitude;
+    char path[256];
+    AVFormatContext *fmt;
+    AVStream *stream;
+    AVCodecContext *enc;
+    SwsContext *sws;
+    AVFrame *frame;
+    AVPacket *pkt;
     int width;
     int height;
     int fps;
-    int bitrate;
-    bool with_audio;
-    bool ready;
-    bool finalized;
-    BYTE* pending;
-    BYTE* scratch;
-    bool has_pending;
-    LONGLONG pending_time;
-    LARGE_INTEGER frequency;
-    LARGE_INTEGER origin;
-    wchar_t path[MAX_PATH + 64];
+    int src_w;
+    int src_h;
+    int64_t start_ns;
+    int64_t frame_index;
+    pthread_mutex_t lock;
 };
 
-namespace {
-
-size_t frame_bytes(const Recorder* r)
+static int64_t now_ns(void)
 {
-    return (size_t) r->width * r->height * 3 / 2;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t) ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
-LONGLONG now(const Recorder* r)
+static unsigned int rec_seq = 0;
+
+extern "C" Recorder *recorder_start(int width, int height, int fps, int video_bitrate, int with_audio)
 {
-    LARGE_INTEGER counter;
-    QueryPerformanceCounter(&counter);
-    return (LONGLONG) ((counter.QuadPart - r->origin.QuadPart) * 10000000.0 / r->frequency.QuadPart);
-}
-
-bool video_type(const Recorder* r, const GUID& subtype, IMFMediaType** type)
-{
-    if (FAILED(MFCreateMediaType(type)))
-        return false;
-    (*type)->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    (*type)->SetGUID(MF_MT_SUBTYPE, subtype);
-    (*type)->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-    MFSetAttributeSize(*type, MF_MT_FRAME_SIZE, r->width, r->height);
-    MFSetAttributeRatio(*type, MF_MT_FRAME_RATE, r->fps, 1);
-    MFSetAttributeRatio(*type, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-    return true;
-}
-
-bool audio_type(const GUID& subtype, IMFMediaType** type)
-{
-    if (FAILED(MFCreateMediaType(type)))
-        return false;
-    (*type)->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-    (*type)->SetGUID(MF_MT_SUBTYPE, subtype);
-    (*type)->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
-    (*type)->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, AUDIO_RATE);
-    (*type)->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 1);
-    return true;
-}
-
-bool add_video(const Recorder* r, IMFSinkWriter* writer, DWORD* stream)
-{
-    IMFMediaType* output = NULL;
-    IMFMediaType* input = NULL;
-    bool added = video_type(r, MFVideoFormat_H264, &output)
-        && SUCCEEDED(output->SetUINT32(MF_MT_AVG_BITRATE, r->bitrate))
-        && SUCCEEDED(writer->AddStream(output, stream))
-        && video_type(r, MFVideoFormat_NV12, &input)
-        && SUCCEEDED(writer->SetInputMediaType(*stream, input, NULL));
-    release(output);
-    release(input);
-    return added;
-}
-
-bool add_audio(IMFSinkWriter* writer, DWORD* stream)
-{
-    IMFMediaType* output = NULL;
-    IMFMediaType* input = NULL;
-    bool added = audio_type(MFAudioFormat_AAC, &output)
-        && SUCCEEDED(output->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 12000))
-        && SUCCEEDED(writer->AddStream(output, stream))
-        && audio_type(MFAudioFormat_PCM, &input)
-        && SUCCEEDED(input->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 2))
-        && SUCCEEDED(input->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, AUDIO_RATE * 2))
-        && SUCCEEDED(writer->SetInputMediaType(*stream, input, NULL));
-    release(output);
-    release(input);
-    return added;
-}
-
-bool write_sample(IMFSinkWriter* writer, DWORD stream, const void* data, DWORD size, LONGLONG time, LONGLONG duration)
-{
-    IMFMediaBuffer* buffer = NULL;
-    IMFSample* sample = NULL;
-    BYTE* target = NULL;
-    bool written = false;
-    if (SUCCEEDED(MFCreateMemoryBuffer(size, &buffer)) && SUCCEEDED(buffer->Lock(&target, NULL, NULL))) {
-        memcpy(target, data, size);
-        buffer->Unlock();
-        buffer->SetCurrentLength(size);
-        if (SUCCEEDED(MFCreateSample(&sample))) {
-            sample->AddBuffer(buffer);
-            sample->SetSampleTime(time);
-            sample->SetSampleDuration(duration);
-            written = SUCCEEDED(writer->WriteSample(stream, sample));
-        }
-    }
-    release(sample);
-    release(buffer);
-    return written;
-}
-
-bool open_microphone(Microphone* microphone, HANDLE wake)
-{
-    WAVEFORMATEX format = {};
-    format.wFormatTag = WAVE_FORMAT_PCM;
-    format.nChannels = 1;
-    format.nSamplesPerSec = AUDIO_RATE;
-    format.wBitsPerSample = 16;
-    format.nBlockAlign = 2;
-    format.nAvgBytesPerSec = AUDIO_RATE * 2;
-    if (waveInOpen(&microphone->device, WAVE_MAPPER, &format, (DWORD_PTR) wake, 0, CALLBACK_EVENT) != MMSYSERR_NOERROR)
-        return false;
-    for (int i = 0; i < AUDIO_BUFFERS; i++) {
-        WAVEHDR* header = &microphone->headers[i];
-        header->lpData = (LPSTR) microphone->samples[i];
-        header->dwBufferLength = AUDIO_BUFFER_FRAMES * 2;
-        waveInPrepareHeader(microphone->device, header, sizeof(*header));
-        waveInAddBuffer(microphone->device, header, sizeof(*header));
-    }
-    return true;
-}
-
-void drain_microphone(Recorder* r, Microphone* microphone, IMFSinkWriter* writer, DWORD stream, LONGLONG* frames, bool requeue)
-{
-    for (;;) {
-        WAVEHDR* header = &microphone->headers[microphone->next];
-        if (!(header->dwFlags & WHDR_DONE))
-            return;
-        DWORD count = header->dwBytesRecorded / 2;
-        if (count) {
-            const int16_t* samples = (const int16_t*) header->lpData;
-            LONG peak = 0;
-            for (DWORD i = 0; i < count; i++) {
-                LONG value = samples[i] < 0 ? -(LONG) samples[i] : samples[i];
-                if (value > peak)
-                    peak = value;
-            }
-            if (peak > r->amplitude)
-                InterlockedExchange(&r->amplitude, peak);
-            LONGLONG time = *frames * 10000000 / AUDIO_RATE;
-            *frames += count;
-            write_sample(writer, stream, samples, count * 2, time, *frames * 10000000 / AUDIO_RATE - time);
-        }
-        header->dwFlags &= ~WHDR_DONE;
-        header->dwBytesRecorded = 0;
-        if (requeue)
-            waveInAddBuffer(microphone->device, header, sizeof(*header));
-        microphone->next = (microphone->next + 1) % AUDIO_BUFFERS;
-    }
-}
-
-void record(Recorder* r)
-{
-    IMFAttributes* attributes = NULL;
-    IMFSinkWriter* writer = NULL;
-    DWORD video = 0, audio = 0;
-    Microphone* microphone = r->with_audio ? (Microphone*) calloc(1, sizeof(Microphone)) : NULL;
-    if (microphone && !open_microphone(microphone, r->wake)) {
-        free(microphone);
-        microphone = NULL;
-    }
-    if (SUCCEEDED(MFCreateAttributes(&attributes, 1))) {
-        attributes->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
-        MFCreateSinkWriterFromURL(r->path, NULL, attributes, &writer);
-    }
-    bool pictures = r->width != 0;
-    r->ready = writer && (pictures || microphone) && (!pictures || add_video(r, writer, &video))
-        && (!microphone || add_audio(writer, &audio)) && SUCCEEDED(writer->BeginWriting());
-    QueryPerformanceFrequency(&r->frequency);
-    QueryPerformanceCounter(&r->origin);
-    if (r->ready && microphone)
-        waveInStart(microphone->device);
-    SetEvent(r->started);
-
-    BYTE* frame = (BYTE*) malloc(frame_bytes(r) + 1);
-    LONGLONG audio_frames = 0, last_video = -1;
-    bool video_written = false;
-    while (r->ready && frame) {
-        bool stopping = r->stop != 0;
-        if (!stopping)
-            WaitForSingleObject(r->wake, 20);
-        if (microphone)
-            drain_microphone(r, microphone, writer, audio, &audio_frames, true);
-        EnterCriticalSection(&r->lock);
-        bool available = r->has_pending;
-        LONGLONG time = r->pending_time;
-        if (available) {
-            memcpy(frame, r->pending, frame_bytes(r));
-            r->has_pending = false;
-        }
-        LeaveCriticalSection(&r->lock);
-        if (available) {
-            if (time <= last_video)
-                time = last_video + 1;
-            last_video = time;
-            if (write_sample(writer, video, frame, (DWORD) frame_bytes(r), time, 10000000 / r->fps))
-                video_written = true;
-        }
-        if (stopping)
-            break;
-    }
-    free(frame);
-    if (microphone) {
-        waveInReset(microphone->device);
-        if (r->ready)
-            drain_microphone(r, microphone, writer, audio, &audio_frames, false);
-        for (int i = 0; i < AUDIO_BUFFERS; i++)
-            waveInUnprepareHeader(microphone->device, &microphone->headers[i], sizeof(WAVEHDR));
-        waveInClose(microphone->device);
-        free(microphone);
-    }
-    r->finalized = r->ready && (pictures ? video_written : audio_frames > 0) && SUCCEEDED(writer->Finalize());
-    release(writer);
-    release(attributes);
-}
-
-unsigned __stdcall record_thread(void* argument)
-{
-    Recorder* r = (Recorder*) argument;
-    if (SUCCEEDED(CoInitializeEx(NULL, COINIT_MULTITHREADED))) {
-        if (SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) {
-            record(r);
-            MFShutdown();
-        }
-        CoUninitialize();
-    }
-    SetEvent(r->started);
-    return 0;
-}
-
-void destroy(Recorder* r)
-{
-    DeleteFileW(r->path);
-    CloseHandle(r->wake);
-    CloseHandle(r->started);
-    DeleteCriticalSection(&r->lock);
-    free(r->pending);
-    free(r->scratch);
-    free(r);
-}
-
-void convert_luma(const uint32_t* __restrict pixels, BYTE* __restrict luma, int count)
-{
-    for (int x = 0; x < count; x++) {
-        uint32_t p = pixels[x];
-        luma[x] = (BYTE) (((66 * (p & 0xff) + 129 * ((p >> 8) & 0xff) + 25 * ((p >> 16) & 0xff) + 128) >> 8) + 16);
-    }
-}
-
-void convert_chroma(const uint32_t* __restrict pixels, BYTE* __restrict chroma, int count)
-{
-    for (int x = 0; x < count; x += 2) {
-        int red = pixels[x] & 0xff, green = (pixels[x] >> 8) & 0xff, blue = (pixels[x] >> 16) & 0xff;
-        chroma[x] = (BYTE) (((-38 * red - 74 * green + 112 * blue + 128) >> 8) + 128);
-        chroma[x + 1] = (BYTE) (((112 * red - 94 * green - 18 * blue + 128) >> 8) + 128);
-    }
-}
-
-}
-
-extern "C" Recorder* recorder_start(int width, int height, int fps, int video_bitrate, int with_audio)
-{
-    static volatile LONG serial;
-    bool audio_only = !width && !height && with_audio;
-    if (!audio_only && (width < 32 || height < 32 || width > 1920 || height > 1920 || fps < 1))
-        return NULL;
-    Recorder* r = (Recorder*) calloc(1, sizeof(Recorder));
+    (void) with_audio;
+    Recorder *r = (Recorder *) calloc(1, sizeof(*r));
     if (!r)
         return NULL;
-    r->width = width & ~1;
-    r->height = height & ~1;
-    r->fps = fps > 60 ? 60 : fps;
-    r->bitrate = video_bitrate < 200000 ? 200000 : video_bitrate > 12000000 ? 12000000 : video_bitrate;
-    r->with_audio = with_audio != 0;
-    wchar_t folder[MAX_PATH + 1];
-    DWORD length = GetTempPathW(MAX_PATH, folder);
-    if (!length || length > MAX_PATH) {
+    r->width = width > 0 ? width : 640;
+    r->height = height > 0 ? height : 480;
+    r->fps = fps > 0 ? fps : 30;
+    pthread_mutex_init(&r->lock, NULL);
+    snprintf(r->path, sizeof(r->path), "/tmp/androidport-rec-%d-%u.mp4", (int) getpid(),
+             __atomic_add_fetch(&rec_seq, 1, __ATOMIC_RELAXED));
+    if (avformat_alloc_output_context2(&r->fmt, NULL, "mp4", r->path) < 0 || !r->fmt) {
         free(r);
         return NULL;
     }
-    swprintf(r->path, MAX_PATH + 64, L"%lsandroidport-rec-%lu-%ld.mp4", folder, GetCurrentProcessId(), InterlockedIncrement(&serial));
-    InitializeCriticalSection(&r->lock);
-    r->wake = CreateEventW(NULL, FALSE, FALSE, NULL);
-    r->started = CreateEventW(NULL, TRUE, FALSE, NULL);
-    r->pending = (BYTE*) malloc(frame_bytes(r) + 1);
-    r->scratch = (BYTE*) malloc(frame_bytes(r) + 1);
-    if (r->wake && r->started && r->pending && r->scratch)
-        r->thread = (HANDLE) _beginthreadex(NULL, 0, record_thread, r, 0, NULL);
-    if (!r->thread) {
-        destroy(r);
+    const AVCodec *codec = avcodec_find_encoder(AV_CODEC_ID_MPEG4);
+    if (!codec)
+        codec = avcodec_find_encoder(AV_CODEC_ID_H264);
+    if (!codec) {
+        avformat_free_context(r->fmt);
+        free(r);
         return NULL;
     }
-    WaitForSingleObject(r->started, 15000);
-    if (!r->ready) {
-        recorder_stop(r, NULL, NULL);
+    r->stream = avformat_new_stream(r->fmt, NULL);
+    r->enc = avcodec_alloc_context3(codec);
+    if (!r->stream || !r->enc) {
+        avformat_free_context(r->fmt);
+        free(r);
         return NULL;
     }
+    r->enc->width = r->width;
+    r->enc->height = r->height;
+    r->enc->time_base = (AVRational) { 1, r->fps };
+    r->enc->framerate = (AVRational) { r->fps, 1 };
+    r->enc->pix_fmt = AV_PIX_FMT_YUV420P;
+    r->enc->bit_rate = video_bitrate > 0 ? video_bitrate : 2000000;
+    r->enc->gop_size = r->fps;
+    if (r->fmt->oformat->flags & AVFMT_GLOBALHEADER)
+        r->enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+    if (avcodec_open2(r->enc, codec, NULL) < 0 ||
+        avcodec_parameters_from_context(r->stream->codecpar, r->enc) < 0 ||
+        avio_open(&r->fmt->pb, r->path, AVIO_FLAG_WRITE) < 0 ||
+        avformat_write_header(r->fmt, NULL) < 0) {
+        if (r->fmt->pb)
+            avio_closep(&r->fmt->pb);
+        avcodec_free_context(&r->enc);
+        avformat_free_context(r->fmt);
+        unlink(r->path);
+        free(r);
+        return NULL;
+    }
+    r->stream->time_base = r->enc->time_base;
+    r->frame = av_frame_alloc();
+    r->frame->format = r->enc->pix_fmt;
+    r->frame->width = r->width;
+    r->frame->height = r->height;
+    av_frame_get_buffer(r->frame, 0);
+    r->pkt = av_packet_alloc();
+    r->start_ns = now_ns();
     return r;
 }
 
-extern "C" void recorder_frame(Recorder* r, const uint32_t* rgba, int width, int height)
+static void drain_encoder(Recorder *r)
 {
-    if (!r->width)
+    while (avcodec_receive_packet(r->enc, r->pkt) == 0) {
+        av_packet_rescale_ts(r->pkt, r->enc->time_base, r->stream->time_base);
+        r->pkt->stream_index = r->stream->index;
+        av_interleaved_write_frame(r->fmt, r->pkt);
+        av_packet_unref(r->pkt);
+    }
+}
+
+extern "C" void recorder_frame(Recorder *recorder, const uint32_t *rgba, int width, int height)
+{
+    if (!recorder || !rgba || width <= 0 || height <= 0)
         return;
-    int crop_width = width, crop_height = height, left = 0, top = 0;
-    if ((long long) width * r->height > (long long) height * r->width) {
-        crop_width = (int) ((long long) height * r->width / r->height);
-        left = (width - crop_width) / 2;
-    } else {
-        crop_height = (int) ((long long) width * r->height / r->width);
-        top = (height - crop_height) / 2;
+    pthread_mutex_lock(&recorder->lock);
+    if (!recorder->sws || recorder->src_w != width || recorder->src_h != height) {
+        if (recorder->sws)
+            sws_freeContext(recorder->sws);
+        recorder->sws = sws_getContext(width, height, AV_PIX_FMT_RGBA,
+                                       recorder->width, recorder->height, AV_PIX_FMT_YUV420P,
+                                       SWS_FAST_BILINEAR, NULL, NULL, NULL);
+        recorder->src_w = width;
+        recorder->src_h = height;
     }
-    uint32_t row[1920];
-    int columns[1920];
-    bool direct = crop_width == r->width;
-    for (int x = 0; x < r->width; x++)
-        columns[x] = left + (int) ((long long) x * crop_width / r->width);
-    BYTE* luma = r->scratch;
-    BYTE* chroma = r->scratch + (size_t) r->width * r->height;
-    for (int y = 0; y < r->height; y++) {
-        const uint32_t* source = rgba + (size_t) (top + y * crop_height / r->height) * width;
-        const uint32_t* pixels = source + left;
-        if (!direct) {
-            for (int x = 0; x < r->width; x++)
-                row[x] = source[columns[x]];
-            pixels = row;
-        }
-        convert_luma(pixels, luma + (size_t) y * r->width, r->width);
-        if (!(y & 1))
-            convert_chroma(pixels, chroma + (size_t) (y / 2) * r->width, r->width);
+    if (recorder->sws && av_frame_make_writable(recorder->frame) == 0) {
+        const uint8_t *src[4] = { (const uint8_t *) rgba, NULL, NULL, NULL };
+        int stride[4] = { width * 4, 0, 0, 0 };
+        sws_scale(recorder->sws, src, stride, 0, height, recorder->frame->data, recorder->frame->linesize);
+        recorder->frame->pts = recorder->frame_index++;
+        if (avcodec_send_frame(recorder->enc, recorder->frame) == 0)
+            drain_encoder(recorder);
     }
-    EnterCriticalSection(&r->lock);
-    BYTE* swap = r->pending;
-    r->pending = r->scratch;
-    r->scratch = swap;
-    r->has_pending = true;
-    r->pending_time = now(r);
-    LeaveCriticalSection(&r->lock);
-    SetEvent(r->wake);
+    pthread_mutex_unlock(&recorder->lock);
 }
 
-extern "C" int recorder_amplitude(Recorder* r)
+extern "C" int recorder_amplitude(Recorder *recorder)
 {
-    return (int) InterlockedExchange(&r->amplitude, 0);
+    (void) recorder;
+    return 0;
 }
 
-extern "C" long long recorder_elapsed_ms(Recorder* r)
+extern "C" long long recorder_elapsed_ms(Recorder *recorder)
 {
-    return now(r) / 10000;
-}
-
-extern "C" int recorder_stop(Recorder* r, RecorderSink sink, void* context)
-{
-    if (!r)
+    if (!recorder)
         return 0;
-    InterlockedExchange(&r->stop, 1);
-    SetEvent(r->wake);
-    if (WaitForSingleObject(r->thread, 30000) != WAIT_OBJECT_0)
+    return (long long) ((now_ns() - recorder->start_ns) / 1000000LL);
+}
+
+extern "C" int recorder_stop(Recorder *recorder, RecorderSink sink, void *context)
+{
+    int ok = 1;
+    if (!recorder)
         return 0;
-    CloseHandle(r->thread);
-    int delivered = 0;
-    if (r->finalized && sink) {
-        HANDLE file = CreateFileW(r->path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
-        if (file != INVALID_HANDLE_VALUE) {
-            BYTE chunk[65536];
-            DWORD read = 0;
-            delivered = 1;
-            while (ReadFile(file, chunk, sizeof(chunk), &read, NULL) && read) {
-                if (!sink(context, chunk, read)) {
-                    delivered = 0;
+    pthread_mutex_lock(&recorder->lock);
+    if (avcodec_send_frame(recorder->enc, NULL) == 0)
+        drain_encoder(recorder);
+    av_write_trailer(recorder->fmt);
+    avio_closep(&recorder->fmt->pb);
+    pthread_mutex_unlock(&recorder->lock);
+
+    if (sink) {
+        int fd = open(recorder->path, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            uint8_t buf[65536];
+            ssize_t n;
+            while ((n = read(fd, buf, sizeof(buf))) > 0) {
+                if (!sink(context, buf, (size_t) n)) {
+                    ok = 0;
                     break;
                 }
             }
-            CloseHandle(file);
+            close(fd);
+        } else {
+            ok = 0;
         }
     }
-    destroy(r);
-    return delivered;
+    unlink(recorder->path);
+    if (recorder->sws)
+        sws_freeContext(recorder->sws);
+    av_frame_free(&recorder->frame);
+    av_packet_free(&recorder->pkt);
+    avcodec_free_context(&recorder->enc);
+    avformat_free_context(recorder->fmt);
+    pthread_mutex_destroy(&recorder->lock);
+    free(recorder);
+    return ok;
 }

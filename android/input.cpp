@@ -1,9 +1,13 @@
 #include <errno.h>
+#include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#define WIN32_LEAN_AND_MEAN
-#define NOGDI
-#include <windows.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+#include <linux/input.h>
 
 #include <utils/Errors.h>
 #include <utils/Log.h>
@@ -18,6 +22,7 @@
 #include "input.h"
 
 extern "C" const char* compat_translate_path(const char* file_path, char* buf, size_t span);
+extern "C" const char* compat_runtime_dir(char* out, size_t size);
 
 namespace android {
 
@@ -39,8 +44,8 @@ uint32_t getAbsAxisUsage(int32_t axis, uint32_t deviceClasses)
 }
 
 static const int QUEUE_SIZE = 1024;
-static SRWLOCK queue_lock = SRWLOCK_INIT;
-static CONDITION_VARIABLE queue_cond = CONDITION_VARIABLE_INIT;
+static pthread_mutex_t queue_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t queue_cond = PTHREAD_COND_INITIALIZER;
 static RawEvent queue[QUEUE_SIZE];
 static int queue_head;
 static int queue_tail;
@@ -56,18 +61,46 @@ static sp<KeyCharacterMap> overlay_kcm;
 static sp<KeyCharacterMap> combined_kcm;
 static sp<KeyCharacterMap> virtual_kcm;
 
-static DWORD WINAPI reader_thread(LPVOID)
+static int read_record(int sock, InputRecord* record)
 {
+    unsigned char* p = (unsigned char*) record;
+    size_t left = sizeof(*record);
+    while (left > 0) {
+        ssize_t n = recv(sock, p, left, 0);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return 0;
+        p += (size_t) n;
+        left -= (size_t) n;
+    }
+    return 1;
+}
+
+static void* reader_thread(void*)
+{
+    char rt[256];
+    char path[108];
+    compat_runtime_dir(rt, sizeof(rt));
+    snprintf(path, sizeof(path), "%s/%s", rt, INPUT_SOCK_NAME);
     for (;;) {
-        HANDLE pipeHandle = CreateFileA(INPUT_PIPE, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
-        if (pipeHandle == INVALID_HANDLE_VALUE) {
-            Sleep(200);
+        int sock = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (sock < 0) {
+            usleep(200000);
+            continue;
+        }
+        struct sockaddr_un addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+        if (connect(sock, (struct sockaddr*) &addr, sizeof(addr)) != 0) {
+            close(sock);
+            usleep(200000);
             continue;
         }
         InputRecord record;
-        DWORD bytesRead = 0;
-        while (ReadFile(pipeHandle, &record, sizeof(record), &bytesRead, NULL) && bytesRead == sizeof(record)) {
-            AcquireSRWLockExclusive(&queue_lock);
+        while (read_record(sock, &record)) {
+            pthread_mutex_lock(&queue_lock);
             int nextItem = (queue_tail + 1) % QUEUE_SIZE;
             if (nextItem != queue_head) {
                 RawEvent& event = queue[queue_tail];
@@ -79,12 +112,12 @@ static DWORD WINAPI reader_thread(LPVOID)
                 queue_tail = nextItem;
             }
             if (record.kind == EV_SYN || record.kind == EV_KEY)
-                WakeConditionVariable(&queue_cond);
-            ReleaseSRWLockExclusive(&queue_lock);
+                pthread_cond_signal(&queue_cond);
+            pthread_mutex_unlock(&queue_lock);
         }
-        CloseHandle(pipeHandle);
+        close(sock);
     }
-    return 0;
+    return NULL;
 }
 
 static int env_int(const char* itemName, int fallback)
@@ -96,9 +129,8 @@ static int env_int(const char* itemName, int fallback)
 
 static sp<KeyCharacterMap> load_kcm(const char* file_path, KeyCharacterMap::Format fmt)
 {
-    char buf[520];
     sp<KeyCharacterMap> keyMap;
-    if (GetFileAttributesA(compat_translate_path(file_path, buf, sizeof(buf))) != INVALID_FILE_ATTRIBUTES)
+    if (access(file_path, R_OK) == 0)
         KeyCharacterMap::load(String8(file_path), fmt, &keyMap);
     return keyMap;
 }
@@ -118,7 +150,9 @@ EventHub::EventHub()
     combined_kcm = base_kcm;
     virtual_kcm = load_kcm("/system/usr/keychars/Virtual.kcm", KeyCharacterMap::FORMAT_BASE);
 
-    CreateThread(NULL, 0, reader_thread, NULL, 0, NULL);
+    pthread_t th;
+    if (pthread_create(&th, NULL, reader_thread, NULL) == 0)
+        pthread_detach(th);
 }
 
 EventHub::~EventHub()
@@ -249,7 +283,7 @@ bool EventHub::markSupportedKeyCodes(int32_t deviceId, size_t numCodes, const in
 size_t EventHub::getEvents(int timeoutMillis, RawEvent* buffer, size_t bufferSize)
 {
     size_t itemCount = 0;
-    AcquireSRWLockExclusive(&queue_lock);
+    pthread_mutex_lock(&queue_lock);
     if (!devices_reported && bufferSize >= 4) {
         static const int32_t ids[] = { VIRTUAL_KEYBOARD_ID, INPUT_KEYBOARD, INPUT_TOUCH };
         nsecs_t currentTime = systemTime(SYSTEM_TIME_MONOTONIC);
@@ -267,17 +301,30 @@ size_t EventHub::getEvents(int timeoutMillis, RawEvent* buffer, size_t bufferSiz
         buffer[itemCount].value = 0;
         itemCount++;
         devices_reported = true;
-        ReleaseSRWLockExclusive(&queue_lock);
+        pthread_mutex_unlock(&queue_lock);
         return itemCount;
     }
-    if (queue_head == queue_tail && !wake_flag && timeoutMillis != 0)
-        SleepConditionVariableSRW(&queue_cond, &queue_lock, timeoutMillis < 0 ? INFINITE : (DWORD) timeoutMillis, 0);
+    if (queue_head == queue_tail && !wake_flag && timeoutMillis != 0) {
+        if (timeoutMillis < 0) {
+            pthread_cond_wait(&queue_cond, &queue_lock);
+        } else {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec += timeoutMillis / 1000;
+            ts.tv_nsec += (long) (timeoutMillis % 1000) * 1000000L;
+            if (ts.tv_nsec >= 1000000000L) {
+                ts.tv_sec += 1;
+                ts.tv_nsec -= 1000000000L;
+            }
+            pthread_cond_timedwait(&queue_cond, &queue_lock, &ts);
+        }
+    }
     wake_flag = false;
     while (queue_head != queue_tail && itemCount < bufferSize) {
         buffer[itemCount++] = queue[queue_head];
         queue_head = (queue_head + 1) % QUEUE_SIZE;
     }
-    ReleaseSRWLockExclusive(&queue_lock);
+    pthread_mutex_unlock(&queue_lock);
     return itemCount;
 }
 
@@ -334,10 +381,10 @@ void EventHub::requestReopenDevices()
 
 void EventHub::wake()
 {
-    AcquireSRWLockExclusive(&queue_lock);
+    pthread_mutex_lock(&queue_lock);
     wake_flag = true;
-    WakeConditionVariable(&queue_cond);
-    ReleaseSRWLockExclusive(&queue_lock);
+    pthread_cond_signal(&queue_cond);
+    pthread_mutex_unlock(&queue_lock);
 }
 
 void EventHub::dump(String8&)

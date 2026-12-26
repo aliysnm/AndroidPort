@@ -1,108 +1,98 @@
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#define _GNU_SOURCE
+#include <errno.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#define CMD_BUF_SIZE 8192
-
-static HANDLE job_object;
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 int __android_log_print(int priority, const char *labelChar, const char *fmt, ...);
 
 typedef struct ChildProc {
-    HANDLE process;
-    DWORD pid;
+    pid_t pid;
     char itemName[128];
 } ChildProc;
 
-static DWORD WINAPI wait_child(LPVOID payload)
+static void *wait_child(void *payload)
 {
     ChildProc *c = (ChildProc *) payload;
-    DWORD kod = 0;
-    WaitForSingleObject(c->process, INFINITE);
-    GetExitCodeProcess(c->process, &kod);
-    __android_log_print(4, "Zygote", "Process %lu (%s) exited with code 0x%lx", c->pid, c->itemName, kod);
-    CloseHandle(c->process);
+    int status = 0;
+    while (waitpid(c->pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    __android_log_print(4, "Zygote", "Process %d (%s) exited with status 0x%x", (int) c->pid, c->itemName, status);
     free(c);
-    return 0;
+    return NULL;
 }
 
-static void watch_child(HANDLE process, DWORD pid, const char *const *argList, int itemCount)
+static void watch_child(pid_t pid, const char *const *argList, int itemCount)
 {
     ChildProc *c = (ChildProc *) calloc(1, sizeof(*c));
-    HANDLE thread;
+    pthread_t thread;
     int i;
-    if (!c) {
-        CloseHandle(process);
+    if (!c)
         return;
-    }
-    c->process = process;
     c->pid = pid;
     for (i = 0; i < itemCount; i++) {
         if (!strncmp(argList[i], "--nice-name=", 12))
-            strncpy(c->itemName, argList[i] + 12, sizeof(c->itemName) - 1);
+            snprintf(c->itemName, sizeof(c->itemName), "%s", argList[i] + 12);
     }
-    thread = CreateThread(NULL, 0, wait_child, c, 0, NULL);
-    if (thread)
-        CloseHandle(thread);
+    if (pthread_create(&thread, NULL, wait_child, c) == 0)
+        pthread_detach(thread);
+    else
+        free(c);
 }
 
 int init_process(void)
 {
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limitInfo;
-    job_object = CreateJobObjectA(NULL, NULL);
-    if (!job_object)
-        return -1;
-    memset(&limitInfo, 0, sizeof(limitInfo));
-    limitInfo.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    return SetInformationJobObject(job_object, JobObjectExtendedLimitInformation, &limitInfo, sizeof(limitInfo)) ? 0 : -1;
-}
-
-static int append_buf(char *run_command, const char *argStr)
-{
-    size_t span = strlen(run_command);
-    if (strchr(argStr, '"') || strchr(argStr, '\\') || span + strlen(argStr) + 4 >= CMD_BUF_SIZE)
-        return -1;
-    snprintf(run_command + span, CMD_BUF_SIZE - span, "%s\"%s\"", span ? " " : "", argStr);
+    signal(SIGPIPE, SIG_IGN);
     return 0;
 }
 
 int spawn_process(const char *const *argList, int itemCount, const char *uid, const char *gid)
 {
-    char program[MAX_PATH];
-    char run_command[CMD_BUF_SIZE];
+    char program[2048];
     char *endPos;
-    STARTUPINFOA startMark;
-    PROCESS_INFORMATION process;
+    ssize_t n;
+    pid_t pid;
+    char **argv;
     int i;
-    if (!GetModuleFileNameA(NULL, program, sizeof(program)))
+    n = readlink("/proc/self/exe", program, sizeof(program) - 1);
+    if (n <= 0)
         return -1;
-    endPos = strrchr(program, '\\');
-    if (!endPos || (size_t) (endPos - program) + sizeof("\\app_process.exe") >= sizeof(program))
+    program[n] = 0;
+    endPos = strrchr(program, '/');
+    if (!endPos || (size_t) (endPos - program) + sizeof("/app_process") >= sizeof(program))
         return -1;
-    strcpy(endPos, "\\app_process.exe");
-    run_command[0] = 0;
-    if (append_buf(run_command, "app_process"))
+    strcpy(endPos, "/app_process");
+    argv = (char **) calloc((size_t) itemCount + 2, sizeof(char *));
+    if (!argv)
         return -1;
-    for (i = 0; i < itemCount; i++) {
-        if (append_buf(run_command, argList[i]))
-            return -1;
+    argv[0] = (char *) "app_process";
+    for (i = 0; i < itemCount; i++)
+        argv[i + 1] = (char *) argList[i];
+    argv[itemCount + 1] = NULL;
+    pid = fork();
+    if (pid < 0) {
+        free(argv);
+        return -1;
     }
-    SetEnvironmentVariableA("COMPAT_UID", uid);
-    SetEnvironmentVariableA("COMPAT_GID", gid);
-    memset(&startMark, 0, sizeof(startMark));
-    startMark.cb = sizeof(startMark);
-    startMark.dwFlags = STARTF_USESTDHANDLES;
-    startMark.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    startMark.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
-    startMark.hStdError = GetStdHandle(STD_ERROR_HANDLE);
-    if (!CreateProcessA(program, run_command, NULL, NULL, TRUE, CREATE_SUSPENDED, NULL, NULL, &startMark, &process))
-        return -1;
-    if (job_object)
-        AssignProcessToJobObject(job_object, process.hProcess);
-    ResumeThread(process.hThread);
-    CloseHandle(process.hThread);
-    watch_child(process.hProcess, process.dwProcessId, argList, itemCount);
-    return (int) process.dwProcessId;
+    if (pid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (uid && *uid)
+            setenv("COMPAT_UID", uid, 1);
+        else
+            unsetenv("COMPAT_UID");
+        if (gid && *gid)
+            setenv("COMPAT_GID", gid, 1);
+        else
+            unsetenv("COMPAT_GID");
+        execv(program, argv);
+        _exit(127);
+    }
+    free(argv);
+    watch_child(pid, argList, itemCount);
+    return (int) pid;
 }

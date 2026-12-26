@@ -7,6 +7,8 @@
 /Android.exe
 /build_owner.txt
 /HANDOFF.MD
+/logs/
+*.AppImage
 __pycache__/
 *.pyc
 *.log

@@ -1,148 +1,194 @@
-#define WIN32_LEAN_AND_MEAN
-#define UNICODE
-#define _UNICODE
-#include <windows.h>
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <wchar.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <SDL2/SDL.h>
 #include "setup.h"
 
-#define OUTPUT_SIZE 8192
-#define TEST_LIMIT 90
+#define INSTALL_RETRY_LIMIT 90
+#define INSTALL_WAIT_SEC 180
 
-typedef struct WorkItem {
-    wchar_t file_path[MAX_PATH];
-    HWND window;
-} WorkItem;
+static pthread_mutex_t install_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned int install_seq = 0;
 
-static SRWLOCK orderIndex = SRWLOCK_INIT;
-static volatile LONG counter;
+typedef struct {
+    void *window;
+    char path[2048];
+} InstallTask;
 
-static int run_pm(const char *dest, char *output, DWORD span)
+static int copy_file(const char *src, const char *dst)
 {
-    wchar_t program[MAX_PATH];
-    wchar_t run_command[1024];
-    wchar_t *endPos;
-    SECURITY_ATTRIBUTES inheritAttrs = { sizeof(inheritAttrs), NULL, TRUE };
-    STARTUPINFOW startMark;
-    PROCESS_INFORMATION process;
-    HANDLE readIn, writeOut;
-    DWORD total = 0, bytesRead = 0;
-    if (!GetModuleFileNameW(NULL, program, MAX_PATH) || (endPos = wcsrchr(program, L'\\')) == NULL)
-        return -1;
-    wcscpy(endPos + 1, L"app_process.exe");
-    _snwprintf(run_command, 1023, L"\"%ls\" -Xrs -Xint:portable /system/bin com.android.commands.pm.Pm install -r %hs",
-               program, dest);
-    run_command[1023] = 0;
-    if (!CreatePipe(&readIn, &writeOut, &inheritAttrs, 0))
-        return -1;
-    SetHandleInformation(readIn, HANDLE_FLAG_INHERIT, 0);
-    memset(&startMark, 0, sizeof(startMark));
-    startMark.cb = sizeof(startMark);
-    startMark.dwFlags = STARTF_USESTDHANDLES;
-    startMark.hStdOutput = writeOut;
-    startMark.hStdError = writeOut;
-    SetEnvironmentVariableW(L"CLASSPATH", L"/system/framework/pm.jar");
-    if (!CreateProcessW(program, run_command, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &startMark, &process)) {
-        CloseHandle(readIn);
-        CloseHandle(writeOut);
-        return -1;
+    int in_fd = open(src, O_RDONLY | O_CLOEXEC);
+    int out_fd;
+    unsigned char buf[65536];
+    ssize_t n;
+    if (in_fd < 0)
+        return 0;
+    out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (out_fd < 0) {
+        close(in_fd);
+        return 0;
     }
-    CloseHandle(writeOut);
-    while (total + 1 < span && ReadFile(readIn, output + total, span - 1 - total, &bytesRead, NULL) && bytesRead)
-        total += bytesRead;
-    output[total] = 0;
-    CloseHandle(readIn);
-    if (WaitForSingleObject(process.hProcess, 180000) != WAIT_OBJECT_0)
-        TerminateProcess(process.hProcess, 1);
-    CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
-    return 0;
-}
-
-static const wchar_t *explain(const char *output)
-{
-    static const struct { const char *code; const wchar_t *text; } reasons[] = {
-        { "INSTALL_FAILED_OLDER_SDK", L"This app needs a newer Android version than 4.4." },
-        { "INSTALL_PARSE_FAILED_NO_CERTIFICATES",
-          L"Android 4.4 cannot read the signature of this app. It is probably made for a newer Android version." },
-        { "INSTALL_PARSE_FAILED", L"The file is damaged or is not an app that Android 4.4 understands." },
-        { "INSTALL_FAILED_INVALID_APK", L"The file is not a valid app." },
-        { "INSTALL_FAILED_INSUFFICIENT_STORAGE", L"There is not enough free space." },
-        { "INSTALL_FAILED_UPDATE_INCOMPATIBLE",
-          L"This app is already installed with a different signature. Uninstall it first." },
-        { "INSTALL_FAILED_VERSION_DOWNGRADE", L"A newer version of this app is already installed." },
-        { "INSTALL_FAILED_MISSING_SHARED_LIBRARY", L"This app needs a library this system does not have." }
-    };
-    unsigned int i;
-    for (i = 0; i < sizeof(reasons) / sizeof(reasons[0]); i++) {
-        if (strstr(output, reasons[i].code))
-            return reasons[i].text;
-    }
-    return L"Android could not install it.";
-}
-
-static DWORD WINAPI install_thread(LPVOID payload)
-{
-    WorkItem *work = (WorkItem *) payload;
-    static char output[OUTPUT_SIZE];
-    wchar_t copyBuf[MAX_PATH * 2];
-    wchar_t msg[1024];
-    wchar_t *root = _wgetenv(L"COMPAT_ROOT");
-    const wchar_t *itemName = wcsrchr(work->file_path, L'\\');
-    char dest[64];
-    const char *err;
-    LONG no = InterlockedIncrement(&counter);
-    int i, isOk = 0;
-    itemName = itemName ? itemName + 1 : work->file_path;
-    AcquireSRWLockExclusive(&orderIndex);
-    output[0] = 0;
-    if (root) {
-        snprintf(dest, sizeof(dest), "/data/local/tmp/install_%ld.apk", no);
-        _snwprintf(copyBuf, MAX_PATH * 2 - 1, L"%ls\\data\\local\\tmp\\install_%ld.apk", root, no);
-        copyBuf[MAX_PATH * 2 - 1] = 0;
-        if (CopyFileW(work->file_path, copyBuf, FALSE)) {
-            for (i = 0; i < TEST_LIMIT; i++) {
-                if (run_pm(dest, output, sizeof(output)))
-                    break;
-                if (strstr(output, "Success") || strstr(output, "Failure"))
-                    break;
-                Sleep(2000);
+    while ((n = read(in_fd, buf, sizeof(buf))) > 0) {
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(out_fd, buf + off, (size_t) (n - off));
+            if (w <= 0) {
+                close(in_fd);
+                close(out_fd);
+                unlink(dst);
+                return 0;
             }
-            isOk = strstr(output, "Success") != NULL;
-            DeleteFileW(copyBuf);
+            off += w;
         }
     }
-    if (isOk) {
-        _snwprintf(msg, 1023, L"Installed %ls. You can find it in the app list.", itemName);
-    } else {
-        err = strstr(output, "Failure");
-        _snwprintf(msg, 1023, L"Failed to install %ls.\n\n%ls\n\n%.200hs", itemName,
-                   err ? explain(err) : L"Could not reach the package manager.", err ? err : "");
-    }
-    msg[1023] = 0;
-    ReleaseSRWLockExclusive(&orderIndex);
-    MessageBoxW(work->window, msg, L"Android", MB_OK | (isOk ? MB_ICONINFORMATION : MB_ICONWARNING));
-    free(work);
-    return 0;
+    close(in_fd);
+    close(out_fd);
+    return n == 0;
 }
 
-void start_install(HWND window, const wchar_t *file_path)
+static int run_pm_install(const char *apk_virtual, char *out, size_t out_size)
 {
-    size_t span = wcslen(file_path);
-    WorkItem *work;
-    HANDLE thread;
-    if (span < 5 || span >= MAX_PATH || _wcsicmp(file_path + span - 4, L".apk"))
+    char exe[2048];
+    char program[2048];
+    char *slash;
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    int pfd[2];
+    pid_t pid;
+    size_t used = 0;
+    int status = 0;
+    out[0] = 0;
+    if (n <= 0)
+        return -1;
+    exe[n] = 0;
+    slash = strrchr(exe, '/');
+    if (!slash)
+        return -1;
+    *slash = 0;
+    snprintf(program, sizeof(program), "%s/app_process", exe);
+    if (pipe2(pfd, O_CLOEXEC) != 0)
+        return -1;
+    pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        char *argv[] = {
+            (char *) "app_process",
+            (char *) "-Xrs",
+            (char *) "-Xint:fast",
+            (char *) "/system/bin",
+            (char *) "com.android.commands.pm.Pm",
+            (char *) "install",
+            (char *) "-r",
+            (char *) apk_virtual,
+            NULL
+        };
+        dup2(pfd[1], STDOUT_FILENO);
+        dup2(pfd[1], STDERR_FILENO);
+        close(pfd[0]);
+        close(pfd[1]);
+        setenv("CLASSPATH", "/system/framework/pm.jar", 1);
+        execv(program, argv);
+        _exit(127);
+    }
+    close(pfd[1]);
+    while (used + 1 < out_size) {
+        ssize_t r = read(pfd[0], out + used, out_size - 1 - used);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0)
+            break;
+        used += (size_t) r;
+    }
+    out[used] = 0;
+    close(pfd[0]);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static void show_install_error(void *window, const char *output)
+{
+    const char *msg = "The app could not be installed.";
+    if (strstr(output, "INSTALL_FAILED_OLDER_SDK"))
+        msg = "This APK requires a newer version of Android than 4.4.";
+    else if (strstr(output, "INSTALL_PARSE_FAILED"))
+        msg = "The APK file could not be parsed.";
+    else if (strstr(output, "INSTALL_FAILED_INSUFFICIENT_STORAGE"))
+        msg = "Not enough storage space to install this app.";
+    else if (strstr(output, "INSTALL_FAILED_UPDATE_INCOMPATIBLE"))
+        msg = "An incompatible version of this app is already installed.";
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Android", msg, (SDL_Window *) window);
+}
+
+static void *install_thread(void *arg)
+{
+    InstallTask *task = (InstallTask *) arg;
+    const char *root = getenv("COMPAT_ROOT");
+    char dest_host[2048];
+    char dest_virt[256];
+    char output[4096];
+    unsigned int id;
+    int attempt;
+    int ok = 0;
+    if (!root || !*root) {
+        free(task);
+        return NULL;
+    }
+    pthread_mutex_lock(&install_lock);
+    id = __atomic_add_fetch(&install_seq, 1, __ATOMIC_RELAXED);
+    snprintf(dest_virt, sizeof(dest_virt), "/data/local/tmp/install_%u.apk", id);
+    snprintf(dest_host, sizeof(dest_host), "%s%s", root, dest_virt);
+    if (copy_file(task->path, dest_host)) {
+        for (attempt = 0; attempt < INSTALL_RETRY_LIMIT; attempt++) {
+            run_pm_install(dest_virt, output, sizeof(output));
+            if (strstr(output, "Success")) {
+                ok = 1;
+                break;
+            }
+            if (strstr(output, "Failure") || strstr(output, "INSTALL_"))
+                break;
+            sleep(2);
+        }
+        unlink(dest_host);
+        if (!ok)
+            show_install_error(task->window, output);
+    } else {
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Android", "Could not read the APK file.", (SDL_Window *) task->window);
+    }
+    pthread_mutex_unlock(&install_lock);
+    free(task);
+    return NULL;
+}
+
+void start_install(void *window, const char *file_path)
+{
+    size_t len;
+    InstallTask *task;
+    pthread_t th;
+    if (!file_path)
         return;
-    work = (WorkItem *) calloc(1, sizeof(*work));
-    if (!work)
+    len = strlen(file_path);
+    if (len < 4 || strcasecmp(file_path + len - 4, ".apk") != 0)
         return;
-    wcscpy(work->file_path, file_path);
-    work->window = window;
-    thread = CreateThread(NULL, 0, install_thread, work, 0, NULL);
-    if (thread)
-        CloseHandle(thread);
+    task = (InstallTask *) calloc(1, sizeof(*task));
+    if (!task)
+        return;
+    task->window = window;
+    snprintf(task->path, sizeof(task->path), "%s", file_path);
+    if (pthread_create(&th, NULL, install_thread, task) == 0)
+        pthread_detach(th);
     else
-        free(work);
+        free(task);
 }
