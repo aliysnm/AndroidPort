@@ -15,7 +15,7 @@ extern "C" {
 int swin_start(int panel_width, int panel_height, int window_width, int window_height, const wchar_t *title, int isVisible);
 void swin_show(const uint32_t *rgba, int widthPx, int heightPx);
 int swin_save(const char *file_path);
-struct HWND__ *yp_window(void);
+void *yp_window(void);
 void yp_set_redraw(void (*request)(void));
 void yp_set_resized(void (*notify)(void));
 void yp_client_size(int *width, int *height);

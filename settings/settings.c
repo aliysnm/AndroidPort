@@ -1,118 +1,95 @@
-#define WIN32_LEAN_AND_MEAN
-#ifndef UNICODE
-#define UNICODE
-#endif
-#ifndef _UNICODE
-#define _UNICODE
-#endif
-#include <windows.h>
-#include <commctrl.h>
-#include <shellapi.h>
+#define _GNU_SOURCE
+#include <gtk/gtk.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <wchar.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
 #include "../adb/paths.h"
 #include "../adb/keys.h"
 
-#define WINDOW_CLASS L"AndroidPortSettings"
-#define PAGE_CLASS L"AndroidPortSettingsPage"
-#define MODEM_PIPE "\\\\.\\pipe\\compat-socket_ops-modemd"
-#define PAGES 5
 #define MAX_KEYS 64
 #define MAX_EVENTS 500
-#define REFRESH_TIMER 1
-
-enum {
-    ID_TABS = 100, ID_MODEM_ON, ID_NAME, ID_CODE, ID_NETWORK, ID_SIGNAL, ID_ANSWER, ID_APPLY, ID_NUMBER, ID_CALL,
-    ID_HANGUP, ID_ADB_ON, ID_COPY, ID_KEYS, ID_REVOKE, ID_HISTORY, ID_REFRESH, ID_CLEAR, ID_SHORTCUTS
-};
 
 static const int network_types[] = { 2, 3, 14 };
-static const wchar_t *const network_names[] = { L"2G (EDGE)", L"3G (UMTS)", L"4G (LTE)" };
+static const char *const network_names[] = { "2G (EDGE)", "3G (UMTS)", "4G (LTE)" };
 static const int signal_levels[] = { 31, 10, 6, 3, 0 };
-static const wchar_t *const signal_names[] = { L"Excellent", L"Good", L"Fair", L"Weak", L"No signal" };
+static const char *const signal_names[] = { "Excellent", "Good", "Fair", "Weak", "No signal" };
 
-static HINSTANCE module;
-static HWND window;
-static HWND tabs;
-static HWND pages[PAGES];
-static HWND status_line;
-static HFONT font;
-static HFONT title_font;
-static int dpi = 96;
+static GtkWidget *main_window;
+static GtkWidget *notebook;
+static GtkWidget *status_label;
+static GtkWidget *chk_modem;
+static GtkWidget *ent_operator;
+static GtkWidget *ent_code;
+static GtkWidget *cmb_network;
+static GtkWidget *cmb_signal;
+static GtkWidget *ent_answer;
+static GtkWidget *ent_caller;
+static GtkWidget *chk_adb;
+static GtkWidget *ent_connect;
+static GtkListStore *store_keys;
+static GtkWidget *tree_keys;
+static GtkWidget *btn_revoke;
+static GtkListStore *store_history;
 static int key_lines[MAX_KEYS];
-static FILETIME history_stamp;
-static FILETIME keys_stamp;
-
-static int scaled(int value)
-{
-    return MulDiv(value, dpi, 96);
-}
+static time_t history_mtime = 0;
+static time_t keys_mtime = 0;
+static int loading_ui = 0;
 
 static void image_file(char *out, size_t size, const char *relative)
 {
-    snprintf(out, size, "%s\\%s", image_root, relative);
+    snprintf(out, size, "%s/%s", image_root, relative);
 }
 
 static void make_folders(void)
 {
     char path[PATH_LEN];
     image_file(path, sizeof(path), "data");
-    CreateDirectoryA(path, NULL);
-    image_file(path, sizeof(path), "data\\misc");
-    CreateDirectoryA(path, NULL);
-    image_file(path, sizeof(path), "data\\misc\\adb");
-    CreateDirectoryA(path, NULL);
+    mkdir(path, 0755);
+    image_file(path, sizeof(path), "data/misc");
+    mkdir(path, 0755);
+    image_file(path, sizeof(path), "data/misc/adb");
+    mkdir(path, 0755);
 }
 
-static void say(const wchar_t *text)
+static void say(const char *text)
 {
-    SetWindowTextW(status_line, text);
+    if (status_label)
+        gtk_label_set_text(GTK_LABEL(status_label), text ? text : "");
 }
 
 static int send_modem(const char *text)
 {
-    HANDLE pipe = INVALID_HANDLE_VALUE;
-    DWORD written = 0;
-    int attempt, sent;
-    for (attempt = 0; attempt < 5; attempt++) {
-        pipe = CreateFileA(MODEM_PIPE, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
-        if (pipe != INVALID_HANDLE_VALUE || GetLastError() != ERROR_PIPE_BUSY)
-            break;
-        WaitNamedPipeA(MODEM_PIPE, 1000);
-    }
-    if (pipe == INVALID_HANDLE_VALUE)
+    const char *rt = getenv("ANDROIDPORT_RUNTIME");
+    struct sockaddr_un addr;
+    int sock;
+    size_t len = strlen(text);
+    int ok = 0;
+    if (!rt || !*rt)
+        rt = "/tmp/androidport";
+    sock = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (sock < 0)
         return 0;
-    sent = WriteFile(pipe, text, (DWORD) strlen(text), &written, NULL) && written == strlen(text);
-    if (sent)
-        FlushFileBuffers(pipe);
-    CloseHandle(pipe);
-    return sent;
-}
-
-static HWND add(HWND parent, const wchar_t *kind, const wchar_t *text, DWORD style, int x, int y, int w, int h, int id)
-{
-    DWORD extended = !wcscmp(kind, L"EDIT") || !wcscmp(kind, L"LISTBOX") || !wcscmp(kind, WC_LISTVIEWW) ? WS_EX_CLIENTEDGE : 0;
-    HWND control = CreateWindowExW(extended, kind, text, WS_CHILD | WS_VISIBLE | style, scaled(x), scaled(y), scaled(w),
-                                   scaled(h), parent, (HMENU) (INT_PTR) id, module, NULL);
-    SendMessageW(control, WM_SETFONT, (WPARAM) font, FALSE);
-    return control;
-}
-
-static HWND control(int page, int id)
-{
-    return GetDlgItem(pages[page], id);
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/socket/modemd", rt);
+    if (connect(sock, (struct sockaddr *) &addr, sizeof(addr)) == 0)
+        ok = (send(sock, text, len, MSG_NOSIGNAL) == (ssize_t) len);
+    close(sock);
+    return ok;
 }
 
 static void load_modem(void)
 {
     char path[PATH_LEN], line[160];
-    wchar_t wide[80];
-    int enabled = 1, signal = 31, network = 3, answer = 5, i, pick;
-    char name[64] = "Android", code[8] = "28699";
+    int enabled = 1, signal_val = 31, network = 3, answer = 5, i, pick;
+    char name[64] = "Android", code[8] = "28699", ans_str[16];
     FILE *f;
-    image_file(path, sizeof(path), "data\\modem.conf");
+    loading_ui = 1;
+    image_file(path, sizeof(path), "data/modem.conf");
     f = fopen(path, "rb");
     while (f && fgets(line, sizeof(line), f)) {
         char *value = strchr(line, '=');
@@ -123,7 +100,7 @@ static void load_modem(void)
         if (!strcmp(line, "enabled"))
             enabled = atoi(value);
         else if (!strcmp(line, "signal"))
-            signal = atoi(value);
+            signal_val = atoi(value);
         else if (!strcmp(line, "network"))
             network = atoi(value);
         else if (!strcmp(line, "answer_after"))
@@ -135,100 +112,79 @@ static void load_modem(void)
     }
     if (f)
         fclose(f);
-    CheckDlgButton(pages[0], ID_MODEM_ON, enabled ? BST_CHECKED : BST_UNCHECKED);
-    MultiByteToWideChar(CP_UTF8, 0, name, -1, wide, 80);
-    SetWindowTextW(control(0, ID_NAME), wide);
-    MultiByteToWideChar(CP_UTF8, 0, code, -1, wide, 80);
-    SetWindowTextW(control(0, ID_CODE), wide);
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(chk_modem), enabled != 0);
+    gtk_entry_set_text(GTK_ENTRY(ent_operator), name);
+    gtk_entry_set_text(GTK_ENTRY(ent_code), code);
     for (i = 0, pick = 1; i < 3; i++) {
         if (network_types[i] == network)
             pick = i;
     }
-    SendMessageW(control(0, ID_NETWORK), CB_SETCURSEL, pick, 0);
+    gtk_combo_box_set_active(GTK_COMBO_BOX(cmb_network), pick);
     for (i = 0, pick = 4; i < 5; i++) {
-        if (signal >= signal_levels[i]) {
+        if (signal_val >= signal_levels[i]) {
             pick = i;
             break;
         }
     }
-    SendMessageW(control(0, ID_SIGNAL), CB_SETCURSEL, pick, 0);
-    SetDlgItemInt(pages[0], ID_ANSWER, answer < 0 ? 0 : answer, FALSE);
+    gtk_combo_box_set_active(GTK_COMBO_BOX(cmb_signal), pick);
+    snprintf(ans_str, sizeof(ans_str), "%d", answer < 0 ? 0 : answer);
+    gtk_entry_set_text(GTK_ENTRY(ent_answer), ans_str);
+    loading_ui = 0;
 }
 
 static int save_modem(void)
 {
     char path[PATH_LEN], temporary[PATH_LEN], name[192], code[16];
-    wchar_t wide[80], digits[16];
-    int network, signal, answer;
-    BOOL ok = FALSE;
+    const char *raw_name = gtk_entry_get_text(GTK_ENTRY(ent_operator));
+    const char *raw_code = gtk_entry_get_text(GTK_ENTRY(ent_code));
+    const char *raw_ans = gtk_entry_get_text(GTK_ENTRY(ent_answer));
+    char *endp = NULL;
+    long answer;
+    int network, signal_val;
     FILE *f;
-    GetWindowTextW(control(0, ID_NAME), wide, 40);
-    if (!wide[0])
-        wcscpy(wide, L"Android");
-    WideCharToMultiByte(CP_UTF8, 0, wide, -1, name, sizeof(name), NULL, NULL);
+    snprintf(name, sizeof(name), "%s", (raw_name && *raw_name) ? raw_name : "Android");
     name[strcspn(name, "\r\n")] = 0;
-    GetWindowTextW(control(0, ID_CODE), digits, 16);
-    WideCharToMultiByte(CP_UTF8, 0, digits, -1, code, sizeof(code), NULL, NULL);
+    snprintf(code, sizeof(code), "%s", raw_code ? raw_code : "");
     if (strlen(code) < 5 || strlen(code) > 6 || strspn(code, "0123456789") != strlen(code)) {
-        say(L"Network code must be 5 or 6 digits.");
+        say("Network code must be 5 or 6 digits.");
         return 0;
     }
-    answer = (int) GetDlgItemInt(pages[0], ID_ANSWER, &ok, FALSE);
-    if (!ok || answer > 600) {
-        say(L"Answer time must be between 0 and 600 seconds.");
+    if (!raw_ans || !*raw_ans) {
+        say("Answer time must be between 0 and 600 seconds.");
         return 0;
     }
-    network = (int) SendMessageW(control(0, ID_NETWORK), CB_GETCURSEL, 0, 0);
-    signal = (int) SendMessageW(control(0, ID_SIGNAL), CB_GETCURSEL, 0, 0);
+    answer = strtol(raw_ans, &endp, 10);
+    if (!endp || *endp != 0 || answer < 0 || answer > 600) {
+        say("Answer time must be between 0 and 600 seconds.");
+        return 0;
+    }
+    network = gtk_combo_box_get_active(GTK_COMBO_BOX(cmb_network));
+    signal_val = gtk_combo_box_get_active(GTK_COMBO_BOX(cmb_signal));
     make_folders();
-    image_file(path, sizeof(path), "data\\modem.conf");
-    image_file(temporary, sizeof(temporary), "data\\modem.conf.new");
+    image_file(path, sizeof(path), "data/modem.conf");
+    image_file(temporary, sizeof(temporary), "data/modem.conf.new");
     f = fopen(temporary, "wb");
     if (!f) {
-        say(L"The settings file could not be written.");
+        say("The settings file could not be written.");
         return 0;
     }
-    fprintf(f, "enabled=%d\noperator=%s\ncode=%s\nnetwork=%d\nsignal=%d\nanswer_after=%d\n",
-            IsDlgButtonChecked(pages[0], ID_MODEM_ON) == BST_CHECKED, name, code,
-            network_types[network < 0 ? 1 : network], signal_levels[signal < 0 ? 0 : signal], answer);
+    fprintf(f, "enabled=%d\noperator=%s\ncode=%s\nnetwork=%d\nsignal=%d\nanswer_after=%ld\n",
+            gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(chk_modem)) ? 1 : 0, name, code,
+            network_types[network < 0 ? 1 : network], signal_levels[signal_val < 0 ? 0 : signal_val], answer);
     fclose(f);
-    if (!MoveFileExA(temporary, path, MOVEFILE_REPLACE_EXISTING)) {
-        say(L"The settings file could not be written.");
+    if (rename(temporary, path) != 0) {
+        say("The settings file could not be written.");
         return 0;
     }
-    say(send_modem("reload\n") ? L"Saved and applied." : L"Saved. It applies the next time Android starts.");
+    say(send_modem("reload\n") ? "Saved and applied." : "Saved. It applies the next time Android starts.");
     return 1;
-}
-
-static void call_android(void)
-{
-    wchar_t wide[64];
-    char number[64], line[96];
-    int used = 0;
-    const wchar_t *from;
-    if (IsDlgButtonChecked(pages[0], ID_MODEM_ON) != BST_CHECKED) {
-        say(L"The modem is off. Turn it on in the Modem tab first.");
-        return;
-    }
-    GetWindowTextW(control(1, ID_NUMBER), wide, 64);
-    for (from = wide; *from && used < 40; from++) {
-        if (wcschr(L"0123456789+*#", *from))
-            number[used++] = (char) *from;
-    }
-    number[used] = 0;
-    if (!used) {
-        say(L"Enter a phone number.");
-        return;
-    }
-    snprintf(line, sizeof(line), "call %s\n", number);
-    say(send_modem(line) ? L"Calling Android." : L"Android is not running.");
 }
 
 static int adb_enabled(void)
 {
     char path[PATH_LEN];
-    image_file(path, sizeof(path), "data\\misc\\adb\\disabled");
-    return GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES;
+    image_file(path, sizeof(path), "data/misc/adb/disabled");
+    return access(path, F_OK) != 0;
 }
 
 static void set_adb(int enabled)
@@ -236,27 +192,29 @@ static void set_adb(int enabled)
     char path[PATH_LEN];
     FILE *f;
     make_folders();
-    image_file(path, sizeof(path), "data\\misc\\adb\\disabled");
+    image_file(path, sizeof(path), "data/misc/adb/disabled");
     if (enabled) {
-        DeleteFileA(path);
+        unlink(path);
     } else {
         f = fopen(path, "wb");
         if (f)
             fclose(f);
     }
-    CheckDlgButton(pages[2], ID_ADB_ON, adb_enabled() ? BST_CHECKED : BST_UNCHECKED);
-    say(adb_enabled() ? L"ADB is on." : L"ADB is off. Open connections are closed.");
+    loading_ui = 1;
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(chk_adb), adb_enabled() != 0);
+    loading_ui = 0;
+    say(adb_enabled() ? "ADB is on." : "ADB is off. Open connections are closed.");
 }
 
-static int changed(const char *relative, FILETIME *stamp)
+static int file_changed(const char *relative, time_t *stamp)
 {
     char path[PATH_LEN];
-    WIN32_FILE_ATTRIBUTE_DATA info;
-    FILETIME now = { 0, 0 };
+    struct stat st;
+    time_t now = 0;
     image_file(path, sizeof(path), relative);
-    if (GetFileAttributesExA(path, GetFileExInfoStandard, &info))
-        now = info.ftLastWriteTime;
-    if (!CompareFileTime(&now, stamp))
+    if (stat(path, &st) == 0)
+        now = st.st_mtime;
+    if (now == *stamp)
         return 0;
     *stamp = now;
     return 1;
@@ -264,474 +222,468 @@ static int changed(const char *relative, FILETIME *stamp)
 
 static void load_keys(void)
 {
-    HWND list = control(2, ID_KEYS);
     char path[PATH_LEN], line[2048], print[64], text[200];
     unsigned char blob[KEY_BLOB];
-    wchar_t wide[200];
     int number = 0, count = 0;
     FILE *f;
-    SendMessageW(list, LB_RESETCONTENT, 0, 0);
-    image_file(path, sizeof(path), "data\\misc\\adb\\adb_keys");
+    gtk_list_store_clear(store_keys);
+    image_file(path, sizeof(path), "data/misc/adb/adb_keys");
     f = fopen(path, "rb");
     while (f && count < MAX_KEYS && fgets(line, sizeof(line), f)) {
         char *owner = strchr(line, ' ');
         if (decode_key(line, blob) && fingerprint(blob, print, sizeof(print))) {
+            GtkTreeIter iter;
             if (owner)
                 owner[strcspn(owner, "\r\n")] = 0;
             snprintf(text, sizeof(text), "%.80s   %s", owner ? owner + 1 : "unknown", print);
-            MultiByteToWideChar(CP_UTF8, 0, text, -1, wide, 200);
-            SendMessageW(list, LB_ADDSTRING, 0, (LPARAM) wide);
+            gtk_list_store_append(store_keys, &iter);
+            gtk_list_store_set(store_keys, &iter, 0, text, 1, count, -1);
             key_lines[count++] = number;
         }
         number++;
     }
     if (f)
         fclose(f);
-    SendMessageW(list, LB_SETHORIZONTALEXTENT, scaled(640), 0);
-    EnableWindow(control(2, ID_REVOKE), count > 0);
+    gtk_widget_set_sensitive(btn_revoke, count > 0);
 }
 
-static void revoke_key(void)
+static void load_history(void)
 {
-    int pick = (int) SendMessageW(control(2, ID_KEYS), LB_GETCURSEL, 0, 0);
+    static char events[MAX_EVENTS][440];
+    char path[PATH_LEN], line[440];
+    int total = 0, i, shown;
+    FILE *f;
+    image_file(path, sizeof(path), "data/misc/adb/history.log");
+    f = fopen(path, "rb");
+    while (f && fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        snprintf(events[total++ % MAX_EVENTS], sizeof(events[0]), "%s", line);
+    }
+    if (f)
+        fclose(f);
+    shown = total < MAX_EVENTS ? total : MAX_EVENTS;
+    gtk_list_store_clear(store_history);
+    for (i = 0; i < shown; i++) {
+        char row[440];
+        char *tab;
+        GtkTreeIter iter;
+        snprintf(row, sizeof(row), "%s", events[(total - 1 - i) % MAX_EVENTS]);
+        tab = strchr(row, '\t');
+        if (tab)
+            *tab++ = 0;
+        gtk_list_store_append(store_history, &iter);
+        gtk_list_store_set(store_history, &iter, 0, row, 1, tab ? tab : "", -1);
+    }
+}
+
+static const char *connect_command(void)
+{
+    static char command[64];
+    const char *v = getenv("ADBD_PORT");
+    int port = 5555;
+    if (v && atoi(v) > 0 && atoi(v) < 65536)
+        port = atoi(v);
+    snprintf(command, sizeof(command), "adb connect 127.0.0.1:%d", port);
+    return command;
+}
+
+static void on_modem_toggle(GtkToggleButton *btn, gpointer data)
+{
+    (void) btn;
+    (void) data;
+    if (loading_ui)
+        return;
+    if (!save_modem())
+        load_modem();
+}
+
+static void on_apply(GtkButton *btn, gpointer data)
+{
+    (void) btn;
+    (void) data;
+    save_modem();
+}
+
+static void on_call(GtkButton *btn, gpointer data)
+{
+    const char *raw = gtk_entry_get_text(GTK_ENTRY(ent_caller));
+    char number[64], line[96];
+    int used = 0;
+    const char *p;
+    (void) btn;
+    (void) data;
+    if (!gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(chk_modem))) {
+        say("The modem is off. Turn it on in the Modem tab first.");
+        return;
+    }
+    for (p = raw ? raw : ""; *p && used < 40; p++) {
+        if (strchr("0123456789+*#", *p))
+            number[used++] = *p;
+    }
+    number[used] = 0;
+    if (!used) {
+        say("Enter a phone number.");
+        return;
+    }
+    snprintf(line, sizeof(line), "call %s\n", number);
+    say(send_modem(line) ? "Calling Android." : "Android is not running.");
+}
+
+static void on_hangup(GtkButton *btn, gpointer data)
+{
+    (void) btn;
+    (void) data;
+    say(send_modem("hangup\n") ? "Hung up." : "Android is not running.");
+}
+
+static void on_adb_toggle(GtkToggleButton *btn, gpointer data)
+{
+    (void) data;
+    if (loading_ui)
+        return;
+    set_adb(gtk_toggle_button_get_active(btn) ? 1 : 0);
+}
+
+static void on_copy(GtkButton *btn, gpointer data)
+{
+    GtkClipboard *cb;
+    (void) btn;
+    (void) data;
+    cb = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+    gtk_clipboard_set_text(cb, connect_command(), -1);
+    say("Copied.");
+}
+
+static void on_revoke(GtkButton *btn, gpointer data)
+{
+    GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(tree_keys));
+    GtkTreeModel *model;
+    GtkTreeIter iter;
+    int pick = -1;
+    GtkWidget *dlg;
+    int resp;
     char path[PATH_LEN], temporary[PATH_LEN], line[2048];
     int number = 0;
     FILE *from, *to;
-    if (pick < 0 || pick >= MAX_KEYS) {
-        say(L"Select a computer in the list first.");
+    (void) btn;
+    (void) data;
+    if (!gtk_tree_selection_get_selected(sel, &model, &iter)) {
+        say("Select a computer in the list first.");
         return;
     }
-    if (MessageBoxW(window, L"Remove this computer's permission to use adb?", L"AndroidPort Settings",
-                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES)
+    gtk_tree_model_get(model, &iter, 1, &pick, -1);
+    if (pick < 0 || pick >= MAX_KEYS)
         return;
-    image_file(path, sizeof(path), "data\\misc\\adb\\adb_keys");
-    image_file(temporary, sizeof(temporary), "data\\misc\\adb\\adb_keys.new");
+    dlg = gtk_message_dialog_new(GTK_WINDOW(main_window), GTK_DIALOG_MODAL, GTK_MESSAGE_QUESTION, GTK_BUTTONS_YES_NO,
+                                 "Remove this computer's permission to use adb?");
+    resp = gtk_dialog_run(GTK_DIALOG(dlg));
+    gtk_widget_destroy(dlg);
+    if (resp != GTK_RESPONSE_YES)
+        return;
+    image_file(path, sizeof(path), "data/misc/adb/adb_keys");
+    image_file(temporary, sizeof(temporary), "data/misc/adb/adb_keys.new");
     from = fopen(path, "rb");
     to = from ? fopen(temporary, "wb") : NULL;
     while (to && fgets(line, sizeof(line), from)) {
         if (number++ != key_lines[pick])
             fputs(line, to);
     }
-    if (from)
-        fclose(from);
-    if (to)
-        fclose(to);
-    say(to && MoveFileExA(temporary, path, MOVEFILE_REPLACE_EXISTING) ? L"Permission removed." : L"The key list could not be changed.");
+    if (from) fclose(from);
+    if (to) fclose(to);
+    say(to && rename(temporary, path) == 0 ? "Permission removed." : "The key list could not be changed.");
     load_keys();
 }
 
-static void load_history(void)
+static void on_refresh(GtkButton *btn, gpointer data)
 {
-    HWND list = control(2, ID_HISTORY);
-    static char events[MAX_EVENTS][440];
-    char path[PATH_LEN], line[440];
-    wchar_t wide[440];
-    int total = 0, i, shown;
-    RECT area;
-    FILE *f;
-    image_file(path, sizeof(path), "data\\misc\\adb\\history.log");
-    f = fopen(path, "rb");
-    while (f && fgets(line, sizeof(line), f)) {
-        line[strcspn(line, "\r\n")] = 0;
-        strcpy(events[total++ % MAX_EVENTS], line);
-    }
-    if (f)
-        fclose(f);
-    shown = total < MAX_EVENTS ? total : MAX_EVENTS;
-    SendMessageW(list, WM_SETREDRAW, FALSE, 0);
-    ListView_DeleteAllItems(list);
-    for (i = 0; i < shown; i++) {
-        LVITEMW item;
-        wchar_t *tab;
-        MultiByteToWideChar(CP_UTF8, 0, events[(total - 1 - i) % MAX_EVENTS], -1, wide, 440);
-        tab = wcschr(wide, L'\t');
-        if (tab)
-            *tab++ = 0;
-        memset(&item, 0, sizeof(item));
-        item.mask = LVIF_TEXT;
-        item.iItem = i;
-        item.pszText = wide;
-        SendMessageW(list, LVM_INSERTITEMW, 0, (LPARAM) &item);
-        item.iSubItem = 1;
-        item.pszText = tab ? tab : L"";
-        SendMessageW(list, LVM_SETITEMTEXTW, i, (LPARAM) &item);
-    }
-    SendMessageW(list, LVM_SETCOLUMNWIDTH, 1, LVSCW_AUTOSIZE);
-    GetClientRect(list, &area);
-    if ((int) SendMessageW(list, LVM_GETCOLUMNWIDTH, 1, 0) < area.right - scaled(130))
-        SendMessageW(list, LVM_SETCOLUMNWIDTH, 1, LVSCW_AUTOSIZE_USEHEADER);
-    SendMessageW(list, WM_SETREDRAW, TRUE, 0);
-    InvalidateRect(list, NULL, TRUE);
-}
-
-static void clear_history(void)
-{
-    char path[PATH_LEN];
-    if (MessageBoxW(window, L"Delete the ADB history? This cannot be undone.", L"AndroidPort Settings",
-                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
-        return;
-    image_file(path, sizeof(path), "data\\misc\\adb\\history.log");
-    DeleteFileA(path);
-    image_file(path, sizeof(path), "data\\misc\\adb\\history.old");
-    DeleteFileA(path);
+    (void) btn;
+    (void) data;
+    load_keys();
     load_history();
-    say(L"History cleared.");
 }
 
-static const wchar_t *connect_command(void)
+static void on_clear_history(GtkButton *btn, gpointer data)
 {
-    static wchar_t command[48];
-    char value[16];
-    int port = 5555;
-    if (GetEnvironmentVariableA("ADBD_PORT", value, sizeof(value)) && atoi(value) > 0 && atoi(value) < 65536)
-        port = atoi(value);
-    _snwprintf(command, 47, L"adb connect 127.0.0.1:%d", port);
-    return command;
-}
-
-static void copy_command(void)
-{
-    size_t size = (wcslen(connect_command()) + 1) * sizeof(wchar_t);
-    HGLOBAL block = GlobalAlloc(GMEM_MOVEABLE, size);
-    void *text = block ? GlobalLock(block) : NULL;
-    if (!text)
+    GtkWidget *dlg;
+    int resp;
+    char path[PATH_LEN];
+    (void) btn;
+    (void) data;
+    dlg = gtk_message_dialog_new(GTK_WINDOW(main_window), GTK_DIALOG_MODAL, GTK_MESSAGE_WARNING, GTK_BUTTONS_YES_NO,
+                                 "Delete the ADB history? This cannot be undone.");
+    resp = gtk_dialog_run(GTK_DIALOG(dlg));
+    gtk_widget_destroy(dlg);
+    if (resp != GTK_RESPONSE_YES)
         return;
-    memcpy(text, connect_command(), size);
-    GlobalUnlock(block);
-    if (OpenClipboard(window)) {
-        EmptyClipboard();
-        if (SetClipboardData(CF_UNICODETEXT, block)) {
-            say(L"Copied.");
-            block = NULL;
-        }
-        CloseClipboard();
-    }
-    if (block)
-        GlobalFree(block);
+    image_file(path, sizeof(path), "data/misc/adb/history.log");
+    unlink(path);
+    image_file(path, sizeof(path), "data/misc/adb/history.old");
+    unlink(path);
+    load_history();
+    say("History cleared.");
 }
 
-static void build_modem(HWND page)
+static void on_page_switch(GtkNotebook *nb, GtkWidget *page, guint idx, gpointer data)
 {
-    HWND list;
+    (void) nb;
+    (void) page;
+    (void) data;
+    say("");
+    if (idx == 2) {
+        loading_ui = 1;
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(chk_adb), adb_enabled() != 0);
+        loading_ui = 0;
+        load_keys();
+        load_history();
+    }
+}
+
+static gboolean on_timer(gpointer data)
+{
+    (void) data;
+    if (gtk_notebook_get_current_page(GTK_NOTEBOOK(notebook)) == 2) {
+        if (file_changed("data/misc/adb/history.log", &history_mtime))
+            load_history();
+        if (file_changed("data/misc/adb/adb_keys", &keys_mtime))
+            load_keys();
+    }
+    return TRUE;
+}
+
+static GtkWidget *build_modem_page(void)
+{
+    GtkWidget *grid = gtk_grid_new();
+    GtkWidget *btn;
     int i;
-    add(page, L"BUTTON", L"Modem service (virtual phone network)", BS_AUTOCHECKBOX | WS_TABSTOP, 16, 16, 400, 22, ID_MODEM_ON);
-    add(page, L"STATIC", L"Operator name", 0, 16, 56, 190, 20, 0);
-    add(page, L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, 212, 53, 200, 24, ID_NAME);
-    add(page, L"STATIC", L"Network code (MCC + MNC)", 0, 16, 90, 190, 20, 0);
-    add(page, L"EDIT", L"", ES_NUMBER | WS_TABSTOP, 212, 87, 100, 24, ID_CODE);
-    SendDlgItemMessageW(page, ID_CODE, EM_SETLIMITTEXT, 6, 0);
-    SendDlgItemMessageW(page, ID_NAME, EM_SETLIMITTEXT, 30, 0);
-    add(page, L"STATIC", L"Network type", 0, 16, 124, 190, 20, 0);
-    list = add(page, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 212, 121, 200, 200, ID_NETWORK);
+    gtk_container_set_border_width(GTK_CONTAINER(grid), 14);
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 10);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 10);
+
+    chk_modem = gtk_check_button_new_with_label("Modem service (virtual phone network)");
+    g_signal_connect(chk_modem, "toggled", G_CALLBACK(on_modem_toggle), NULL);
+    gtk_grid_attach(GTK_GRID(grid), chk_modem, 0, 0, 3, 1);
+
+    gtk_grid_attach(GTK_GRID(grid), gtk_label_new("Operator name"), 0, 1, 1, 1);
+    ent_operator = gtk_entry_new();
+    gtk_entry_set_max_length(GTK_ENTRY(ent_operator), 30);
+    gtk_grid_attach(GTK_GRID(grid), ent_operator, 1, 1, 2, 1);
+
+    gtk_grid_attach(GTK_GRID(grid), gtk_label_new("Network code (MCC + MNC)"), 0, 2, 1, 1);
+    ent_code = gtk_entry_new();
+    gtk_entry_set_max_length(GTK_ENTRY(ent_code), 6);
+    gtk_grid_attach(GTK_GRID(grid), ent_code, 1, 2, 1, 1);
+
+    gtk_grid_attach(GTK_GRID(grid), gtk_label_new("Network type"), 0, 3, 1, 1);
+    cmb_network = gtk_combo_box_text_new();
     for (i = 0; i < 3; i++)
-        SendMessageW(list, CB_ADDSTRING, 0, (LPARAM) network_names[i]);
-    add(page, L"STATIC", L"Signal strength", 0, 16, 158, 190, 20, 0);
-    list = add(page, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 212, 155, 200, 220, ID_SIGNAL);
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(cmb_network), network_names[i]);
+    gtk_grid_attach(GTK_GRID(grid), cmb_network, 1, 3, 2, 1);
+
+    gtk_grid_attach(GTK_GRID(grid), gtk_label_new("Signal strength"), 0, 4, 1, 1);
+    cmb_signal = gtk_combo_box_text_new();
     for (i = 0; i < 5; i++)
-        SendMessageW(list, CB_ADDSTRING, 0, (LPARAM) signal_names[i]);
-    add(page, L"STATIC", L"Outgoing calls are answered after", 0, 16, 192, 195, 20, 0);
-    add(page, L"EDIT", L"", ES_NUMBER | WS_TABSTOP, 212, 189, 60, 24, ID_ANSWER);
-    SendDlgItemMessageW(page, ID_ANSWER, EM_SETLIMITTEXT, 3, 0);
-    add(page, L"STATIC", L"seconds (0 = never)", 0, 280, 192, 140, 20, 0);
-    add(page, L"BUTTON", L"Apply", BS_PUSHBUTTON | WS_TABSTOP, 212, 232, 100, 28, ID_APPLY);
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(cmb_signal), signal_names[i]);
+    gtk_grid_attach(GTK_GRID(grid), cmb_signal, 1, 4, 2, 1);
+
+    gtk_grid_attach(GTK_GRID(grid), gtk_label_new("Outgoing calls are answered after"), 0, 5, 1, 1);
+    ent_answer = gtk_entry_new();
+    gtk_entry_set_max_length(GTK_ENTRY(ent_answer), 3);
+    gtk_entry_set_width_chars(GTK_ENTRY(ent_answer), 6);
+    gtk_grid_attach(GTK_GRID(grid), ent_answer, 1, 5, 1, 1);
+    gtk_grid_attach(GTK_GRID(grid), gtk_label_new("seconds (0 = never)"), 2, 5, 1, 1);
+
+    btn = gtk_button_new_with_label("Apply");
+    g_signal_connect(btn, "clicked", G_CALLBACK(on_apply), NULL);
+    gtk_grid_attach(GTK_GRID(grid), btn, 1, 6, 1, 1);
+    return grid;
 }
 
-static void build_calls(HWND page)
+static GtkWidget *build_calls_page(void)
 {
-    add(page, L"STATIC", L"Call this Android from a virtual phone. Calls ring and can be answered, but carry no voice.", 0,
-        16, 16, 420, 36, 0);
-    add(page, L"STATIC", L"Caller number", 0, 16, 68, 100, 20, 0);
-    add(page, L"EDIT", L"05550000000", ES_AUTOHSCROLL | WS_TABSTOP, 122, 65, 200, 24, ID_NUMBER);
-    SendDlgItemMessageW(page, ID_NUMBER, EM_SETLIMITTEXT, 40, 0);
-    add(page, L"BUTTON", L"Call Android", BS_PUSHBUTTON | WS_TABSTOP, 122, 104, 110, 28, ID_CALL);
-    add(page, L"BUTTON", L"Hang up", BS_PUSHBUTTON | WS_TABSTOP, 240, 104, 82, 28, ID_HANGUP);
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    GtkWidget *lbl = gtk_label_new("Call this Android from a virtual phone. Calls ring and can be answered, but carry no voice.");
+    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *b_call = gtk_button_new_with_label("Call Android");
+    GtkWidget *b_hang = gtk_button_new_with_label("Hang up");
+    gtk_container_set_border_width(GTK_CONTAINER(box), 14);
+    gtk_label_set_line_wrap(GTK_LABEL(lbl), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(lbl), 0.0f);
+    gtk_box_pack_start(GTK_BOX(box), lbl, FALSE, FALSE, 0);
+    ent_caller = gtk_entry_new();
+    gtk_entry_set_max_length(GTK_ENTRY(ent_caller), 40);
+    gtk_entry_set_text(GTK_ENTRY(ent_caller), "05550000000");
+    gtk_box_pack_start(GTK_BOX(row), gtk_label_new("Caller number"), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(row), ent_caller, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+    g_signal_connect(b_call, "clicked", G_CALLBACK(on_call), NULL);
+    g_signal_connect(b_hang, "clicked", G_CALLBACK(on_hangup), NULL);
+    gtk_box_pack_start(GTK_BOX(btns), b_call, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(btns), b_hang, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), btns, FALSE, FALSE, 0);
+    return box;
 }
 
-static void build_adb(HWND page)
+static GtkWidget *build_adb_page(void)
 {
-    HWND list;
-    LVCOLUMNW column;
-    add(page, L"BUTTON", L"ADB debugging (this computer only)", BS_AUTOCHECKBOX | WS_TABSTOP, 16, 12, 400, 22, ID_ADB_ON);
-    add(page, L"EDIT", connect_command(), ES_READONLY | ES_AUTOHSCROLL, 16, 40, 320, 24, 0);
-    add(page, L"BUTTON", L"Copy", BS_PUSHBUTTON | WS_TABSTOP, 344, 39, 92, 26, ID_COPY);
-    add(page, L"STATIC", L"Allowed computers", 0, 16, 74, 200, 18, 0);
-    add(page, L"LISTBOX", L"", LBS_NOTIFY | WS_VSCROLL | WS_HSCROLL | LBS_NOINTEGRALHEIGHT | WS_TABSTOP, 16, 94, 320, 62, ID_KEYS);
-    add(page, L"BUTTON", L"Revoke", BS_PUSHBUTTON | WS_TABSTOP, 344, 93, 92, 26, ID_REVOKE);
-    add(page, L"STATIC", L"History", 0, 16, 166, 200, 18, 0);
-    list = add(page, WC_LISTVIEWW, L"", LVS_REPORT | LVS_SINGLESEL | LVS_NOSORTHEADER | WS_TABSTOP, 16, 186, 420, 150, ID_HISTORY);
-    ListView_SetExtendedListViewStyle(list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-    memset(&column, 0, sizeof(column));
-    column.mask = LVCF_TEXT | LVCF_WIDTH;
-    column.cx = scaled(130);
-    column.pszText = L"Time";
-    SendMessageW(list, LVM_INSERTCOLUMNW, 0, (LPARAM) &column);
-    column.cx = scaled(260);
-    column.pszText = L"Event";
-    SendMessageW(list, LVM_INSERTCOLUMNW, 1, (LPARAM) &column);
-    add(page, L"BUTTON", L"Refresh", BS_PUSHBUTTON | WS_TABSTOP, 248, 342, 92, 26, ID_REFRESH);
-    add(page, L"BUTTON", L"Clear history", BS_PUSHBUTTON | WS_TABSTOP, 344, 342, 92, 26, ID_CLEAR);
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    GtkWidget *row_cmd = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *row_keys = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *row_btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget *btn_copy = gtk_button_new_with_label("Copy");
+    GtkWidget *btn_ref = gtk_button_new_with_label("Refresh");
+    GtkWidget *btn_clr = gtk_button_new_with_label("Clear history");
+    GtkWidget *sw_keys = gtk_scrolled_window_new(NULL, NULL);
+    GtkWidget *sw_hist = gtk_scrolled_window_new(NULL, NULL);
+    GtkWidget *tree_hist;
+    GtkCellRenderer *r1, *r2, *r3;
+    gtk_container_set_border_width(GTK_CONTAINER(box), 12);
+
+    chk_adb = gtk_check_button_new_with_label("ADB debugging (this computer only)");
+    g_signal_connect(chk_adb, "toggled", G_CALLBACK(on_adb_toggle), NULL);
+    gtk_box_pack_start(GTK_BOX(box), chk_adb, FALSE, FALSE, 0);
+
+    ent_connect = gtk_entry_new();
+    gtk_editable_set_editable(GTK_EDITABLE(ent_connect), FALSE);
+    gtk_entry_set_text(GTK_ENTRY(ent_connect), connect_command());
+    g_signal_connect(btn_copy, "clicked", G_CALLBACK(on_copy), NULL);
+    gtk_box_pack_start(GTK_BOX(row_cmd), ent_connect, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(row_cmd), btn_copy, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), row_cmd, FALSE, FALSE, 0);
+
+    gtk_box_pack_start(GTK_BOX(box), gtk_label_new("Allowed computers"), FALSE, FALSE, 0);
+    store_keys = gtk_list_store_new(2, G_TYPE_STRING, G_TYPE_INT);
+    tree_keys = gtk_tree_view_new_with_model(GTK_TREE_MODEL(store_keys));
+    gtk_tree_view_set_headers_visible(GTK_TREE_VIEW(tree_keys), FALSE);
+    r1 = gtk_cell_renderer_text_new();
+    gtk_tree_view_append_column(GTK_TREE_VIEW(tree_keys), gtk_tree_view_column_new_with_attributes("", r1, "text", 0, NULL));
+    gtk_widget_set_size_request(sw_keys, -1, 70);
+    gtk_container_add(GTK_CONTAINER(sw_keys), tree_keys);
+    btn_revoke = gtk_button_new_with_label("Revoke");
+    g_signal_connect(btn_revoke, "clicked", G_CALLBACK(on_revoke), NULL);
+    gtk_box_pack_start(GTK_BOX(row_keys), sw_keys, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(row_keys), btn_revoke, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), row_keys, FALSE, FALSE, 0);
+
+    gtk_box_pack_start(GTK_BOX(box), gtk_label_new("History"), FALSE, FALSE, 0);
+    store_history = gtk_list_store_new(2, G_TYPE_STRING, G_TYPE_STRING);
+    tree_hist = gtk_tree_view_new_with_model(GTK_TREE_MODEL(store_history));
+    r2 = gtk_cell_renderer_text_new();
+    r3 = gtk_cell_renderer_text_new();
+    gtk_tree_view_append_column(GTK_TREE_VIEW(tree_hist), gtk_tree_view_column_new_with_attributes("Time", r2, "text", 0, NULL));
+    gtk_tree_view_append_column(GTK_TREE_VIEW(tree_hist), gtk_tree_view_column_new_with_attributes("Event", r3, "text", 1, NULL));
+    gtk_container_add(GTK_CONTAINER(sw_hist), tree_hist);
+    gtk_box_pack_start(GTK_BOX(box), sw_hist, TRUE, TRUE, 0);
+
+    g_signal_connect(btn_ref, "clicked", G_CALLBACK(on_refresh), NULL);
+    g_signal_connect(btn_clr, "clicked", G_CALLBACK(on_clear_history), NULL);
+    gtk_box_pack_end(GTK_BOX(row_btns), btn_clr, FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(row_btns), btn_ref, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(box), row_btns, FALSE, FALSE, 0);
+    return box;
 }
 
-static void build_shortcuts(HWND page)
+static GtkWidget *build_shortcuts_page(void)
 {
-    static const wchar_t *const rows[][2] = {
-        { L"Esc or right click", L"Back" },
-        { L"F1 or middle click", L"Home" },
-        { L"F2", L"Menu" },
-        { L"F3", L"Recent apps" },
-        { L"F4", L"Search" },
-        { L"F9", L"Volume down" },
-        { L"F10", L"Volume up" },
-        { L"F12", L"Power button" },
-        { L"F11 or Alt+Enter", L"Full screen" },
-        { L"Mouse wheel", L"Scroll" },
-        { L"Shift + mouse wheel", L"Scroll sideways" },
-        { L"Drop an APK on the window", L"Install the app" },
-        { L"Ctrl+Shift+S", L"Open these settings" },
-        { L"Alt+F4", L"Close Android" }
+    static const char *const rows[][2] = {
+        { "Esc or right click", "Back" },
+        { "F1 or middle click", "Home" },
+        { "F2", "Menu" },
+        { "F3", "Recent apps" },
+        { "F4", "Search" },
+        { "F9", "Volume down" },
+        { "F10", "Volume up" },
+        { "F12", "Power button" },
+        { "F11 or Alt+Enter", "Full screen" },
+        { "Mouse wheel", "Scroll" },
+        { "Shift + mouse wheel", "Scroll sideways" },
+        { "Drop an APK on the window", "Install the app" },
+        { "Ctrl+Shift+S", "Open these settings" },
+        { "Alt+F4", "Close Android" }
     };
-    HWND list = add(page, WC_LISTVIEWW, L"", LVS_REPORT | LVS_SINGLESEL | LVS_NOSORTHEADER | WS_TABSTOP, 16, 16, 420, 326,
-                    ID_SHORTCUTS);
-    LVCOLUMNW column;
-    int i;
-    ListView_SetExtendedListViewStyle(list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-    memset(&column, 0, sizeof(column));
-    column.mask = LVCF_TEXT | LVCF_WIDTH;
-    column.cx = scaled(200);
-    column.pszText = L"Key or action";
-    SendMessageW(list, LVM_INSERTCOLUMNW, 0, (LPARAM) &column);
-    column.pszText = L"What it does";
-    SendMessageW(list, LVM_INSERTCOLUMNW, 1, (LPARAM) &column);
-    for (i = 0; i < (int) (sizeof(rows) / sizeof(rows[0])); i++) {
-        LVITEMW item;
-        memset(&item, 0, sizeof(item));
-        item.mask = LVIF_TEXT;
-        item.iItem = i;
-        item.pszText = (wchar_t *) rows[i][0];
-        SendMessageW(list, LVM_INSERTITEMW, 0, (LPARAM) &item);
-        item.iSubItem = 1;
-        item.pszText = (wchar_t *) rows[i][1];
-        SendMessageW(list, LVM_SETITEMTEXTW, i, (LPARAM) &item);
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    GtkWidget *sw = gtk_scrolled_window_new(NULL, NULL);
+    GtkListStore *store = gtk_list_store_new(2, G_TYPE_STRING, G_TYPE_STRING);
+    GtkWidget *tree = gtk_tree_view_new_with_model(GTK_TREE_MODEL(store));
+    GtkCellRenderer *r1 = gtk_cell_renderer_text_new();
+    GtkCellRenderer *r2 = gtk_cell_renderer_text_new();
+    size_t i;
+    gtk_container_set_border_width(GTK_CONTAINER(box), 12);
+    gtk_tree_view_append_column(GTK_TREE_VIEW(tree), gtk_tree_view_column_new_with_attributes("Key or action", r1, "text", 0, NULL));
+    gtk_tree_view_append_column(GTK_TREE_VIEW(tree), gtk_tree_view_column_new_with_attributes("What it does", r2, "text", 1, NULL));
+    for (i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        GtkTreeIter iter;
+        gtk_list_store_append(store, &iter);
+        gtk_list_store_set(store, &iter, 0, rows[i][0], 1, rows[i][1], -1);
     }
-    SendMessageW(list, LVM_SETCOLUMNWIDTH, 1, LVSCW_AUTOSIZE_USEHEADER);
-    add(page, L"STATIC", L"On some laptops the F keys need the Fn key.", 0, 16, 350, 420, 18, 0);
+    gtk_container_add(GTK_CONTAINER(sw), tree);
+    gtk_box_pack_start(GTK_BOX(box), sw, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(box), gtk_label_new("On some laptops the F keys need the Fn key."), FALSE, FALSE, 0);
+    return box;
 }
 
-static void build_about(HWND page)
+static GtkWidget *build_about_page(void)
 {
-    HWND picture = add(page, L"STATIC", L"", SS_ICON | SS_REALSIZEIMAGE, 190, 40, 72, 72, 0);
-    HWND title;
-    SendMessageW(picture, STM_SETICON,
-                 (WPARAM) LoadImageW(module, MAKEINTRESOURCEW(1), IMAGE_ICON, scaled(72), scaled(72), LR_DEFAULTCOLOR), 0);
-    title = add(page, L"STATIC", L"AndroidPort", SS_CENTER, 16, 128, 420, 34, 0);
-    SendMessageW(title, WM_SETFONT, (WPARAM) title_font, FALSE);
-    add(page, L"STATIC", L"Made by aliysnm with love", SS_CENTER, 16, 178, 420, 22, 0);
-    add(page, L"STATIC", L"Artificial intelligence was used, partially or fully, in writing this application.",
-        SS_CENTER, 36, 210, 380, 44, 0);
-}
-
-static void show_page(int index)
-{
-    int i;
-    for (i = 0; i < PAGES; i++)
-        ShowWindow(pages[i], i == index ? SW_SHOW : SW_HIDE);
-    say(L"");
-    if (index == 2) {
-        CheckDlgButton(pages[2], ID_ADB_ON, adb_enabled() ? BST_CHECKED : BST_UNCHECKED);
-        load_keys();
-        load_history();
-    }
-}
-
-static void command(int id, int code)
-{
-    if (code != BN_CLICKED)
-        return;
-    switch (id) {
-    case ID_MODEM_ON:
-        if (!save_modem())
-            load_modem();
-        break;
-    case ID_APPLY:
-        save_modem();
-        break;
-    case ID_CALL:
-        call_android();
-        break;
-    case ID_HANGUP:
-        say(send_modem("hangup\n") ? L"Hung up." : L"Android is not running.");
-        break;
-    case ID_ADB_ON:
-        set_adb(IsDlgButtonChecked(pages[2], ID_ADB_ON) == BST_CHECKED);
-        break;
-    case ID_COPY:
-        copy_command();
-        break;
-    case ID_REVOKE:
-        revoke_key();
-        break;
-    case ID_REFRESH:
-        load_keys();
-        load_history();
-        break;
-    case ID_CLEAR:
-        clear_history();
-        break;
-    }
-}
-
-static LRESULT CALLBACK page_proc(HWND page, UINT message, WPARAM wide, LPARAM extra)
-{
-    switch (message) {
-    case WM_COMMAND:
-        command(LOWORD(wide), HIWORD(wide));
-        return 0;
-    case WM_CTLCOLORSTATIC:
-        if (GetDlgCtrlID((HWND) extra) == 0 || GetDlgCtrlID((HWND) extra) == ID_MODEM_ON
-            || GetDlgCtrlID((HWND) extra) == ID_ADB_ON) {
-            SetBkColor((HDC) wide, GetSysColor(COLOR_WINDOW));
-            return (LRESULT) GetSysColorBrush(COLOR_WINDOW);
+    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    GtkWidget *title = gtk_label_new(NULL);
+    GtkWidget *orig = gtk_label_new("Made by aliysnm with love");
+    GtkWidget *linux_credit = gtk_label_new("Linux version made by gokayly");
+    GtkWidget *ai = gtk_label_new("Artificial intelligence was used, partially or fully, in writing this application.");
+    const char *appdir = getenv("APPDIR");
+    char icon_path[PATH_LEN];
+    gtk_container_set_border_width(GTK_CONTAINER(box), 24);
+    gtk_widget_set_valign(box, GTK_ALIGN_CENTER);
+    if (appdir && *appdir)
+        snprintf(icon_path, sizeof(icon_path), "%s/androidport.png", appdir);
+    else
+        snprintf(icon_path, sizeof(icon_path), "%s/../settings/android.png", run_dir);
+    if (access(icon_path, R_OK) == 0) {
+        GdkPixbuf *pb = gdk_pixbuf_new_from_file_at_scale(icon_path, 72, 72, TRUE, NULL);
+        if (pb) {
+            gtk_box_pack_start(GTK_BOX(box), gtk_image_new_from_pixbuf(pb), FALSE, FALSE, 6);
+            g_object_unref(pb);
         }
-        break;
     }
-    return DefWindowProcW(page, message, wide, extra);
+    gtk_label_set_markup(GTK_LABEL(title), "<span size='xx-large' weight='bold'>AndroidPort</span>");
+    gtk_label_set_line_wrap(GTK_LABEL(ai), TRUE);
+    gtk_label_set_justify(GTK_LABEL(ai), GTK_JUSTIFY_CENTER);
+    gtk_box_pack_start(GTK_BOX(box), title, FALSE, FALSE, 4);
+    gtk_box_pack_start(GTK_BOX(box), orig, FALSE, FALSE, 2);
+    gtk_box_pack_start(GTK_BOX(box), linux_credit, FALSE, FALSE, 2);
+    gtk_box_pack_start(GTK_BOX(box), ai, FALSE, FALSE, 8);
+    return box;
 }
 
-static void build(HWND owner)
+int main(int argc, char **argv)
 {
-    static const wchar_t *const names[PAGES] = { L"Modem", L"Calls", L"ADB", L"Shortcuts", L"About" };
-    static void (*const builders[PAGES])(HWND) = { build_modem, build_calls, build_adb, build_shortcuts, build_about };
-    RECT area;
-    TCITEMW item;
-    int i;
-    tabs = add(owner, WC_TABCONTROLW, L"", WS_CLIPSIBLINGS | WS_TABSTOP, 8, 8, 460, 408, ID_TABS);
-    for (i = 0; i < PAGES; i++) {
-        memset(&item, 0, sizeof(item));
-        item.mask = TCIF_TEXT;
-        item.pszText = (wchar_t *) names[i];
-        SendMessageW(tabs, TCM_INSERTITEMW, i, (LPARAM) &item);
-    }
-    GetWindowRect(tabs, &area);
-    MapWindowPoints(NULL, owner, (POINT *) &area, 2);
-    TabCtrl_AdjustRect(tabs, FALSE, &area);
-    for (i = 0; i < PAGES; i++) {
-        pages[i] = CreateWindowExW(WS_EX_CONTROLPARENT, PAGE_CLASS, L"", WS_CHILD, area.left, area.top,
-                                   area.right - area.left, area.bottom - area.top, owner, NULL, module, NULL);
-        SetWindowPos(pages[i], HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-        builders[i](pages[i]);
-    }
-    status_line = add(owner, L"STATIC", L"", 0, 12, 424, 452, 20, 0);
-    load_modem();
-    show_page(0);
-}
-
-static LRESULT CALLBACK window_proc(HWND owner, UINT message, WPARAM wide, LPARAM extra)
-{
-    switch (message) {
-    case WM_CREATE:
-        window = owner;
-        build(owner);
-        SetTimer(owner, REFRESH_TIMER, 1500, NULL);
-        return 0;
-    case WM_NOTIFY:
-        if (((NMHDR *) extra)->idFrom == ID_TABS && ((NMHDR *) extra)->code == (UINT) TCN_SELCHANGE)
-            show_page(TabCtrl_GetCurSel(tabs));
-        return 0;
-    case WM_TIMER:
-        if (IsWindowVisible(pages[2])) {
-            if (changed("data\\misc\\adb\\history.log", &history_stamp))
-                load_history();
-            if (changed("data\\misc\\adb\\adb_keys", &keys_stamp))
-                load_keys();
-        }
-        return 0;
-    case WM_DESTROY:
-        PostQuitMessage(0);
-        return 0;
-    }
-    return DefWindowProcW(owner, message, wide, extra);
-}
-
-static void use_modern_controls(HINSTANCE instance)
-{
-    typedef BOOL (WINAPI *Initialize)(const INITCOMMONCONTROLSEX *);
-    INITCOMMONCONTROLSEX common = { sizeof(common), ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES };
-    wchar_t path[MAX_PATH];
-    ACTCTXW context;
-    ULONG_PTR cookie;
-    HANDLE handle;
-    HMODULE library;
-    Initialize initialize;
-    if (GetModuleFileNameW(instance, path, MAX_PATH)) {
-        memset(&context, 0, sizeof(context));
-        context.cbSize = sizeof(context);
-        context.dwFlags = ACTCTX_FLAG_RESOURCE_NAME_VALID;
-        context.lpSource = path;
-        context.lpResourceName = MAKEINTRESOURCEW(2);
-        handle = CreateActCtxW(&context);
-        if (handle != INVALID_HANDLE_VALUE)
-            ActivateActCtx(handle, &cookie);
-    }
-    library = LoadLibraryW(L"comctl32.dll");
-    initialize = library ? (Initialize) (void *) GetProcAddress(library, "InitCommonControlsEx") : NULL;
-    if (initialize)
-        initialize(&common);
-}
-
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR arguments, int show)
-{
-    NONCLIENTMETRICSW metrics;
-    WNDCLASSW kind;
-    RECT frame;
-    MSG message;
-    HDC screen;
-    HWND existing;
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    (void) previous;
-    (void) arguments;
-    existing = FindWindowW(WINDOW_CLASS, NULL);
-    if (existing) {
-        ShowWindow(existing, SW_RESTORE);
-        SetForegroundWindow(existing);
-        return 0;
-    }
-    module = instance;
+    GtkWidget *vbox;
     init_paths();
-    SetProcessDPIAware();
-    screen = GetDC(NULL);
-    dpi = GetDeviceCaps(screen, LOGPIXELSX);
-    ReleaseDC(NULL, screen);
-    use_modern_controls(instance);
-    metrics.cbSize = sizeof(metrics);
-    SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0);
-    font = CreateFontIndirectW(&metrics.lfMessageFont);
-    metrics.lfMessageFont.lfHeight = metrics.lfMessageFont.lfHeight * 2;
-    metrics.lfMessageFont.lfWeight = FW_SEMIBOLD;
-    title_font = CreateFontIndirectW(&metrics.lfMessageFont);
-    memset(&kind, 0, sizeof(kind));
-    kind.lpfnWndProc = page_proc;
-    kind.hInstance = instance;
-    kind.hCursor = LoadCursor(NULL, IDC_ARROW);
-    kind.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
-    kind.lpszClassName = PAGE_CLASS;
-    RegisterClassW(&kind);
-    kind.lpfnWndProc = window_proc;
-    kind.hbrBackground = GetSysColorBrush(COLOR_BTNFACE);
-    kind.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1));
-    kind.lpszClassName = WINDOW_CLASS;
-    RegisterClassW(&kind);
-    SetRect(&frame, 0, 0, scaled(476), scaled(452));
-    AdjustWindowRect(&frame, style, FALSE);
-    if (!CreateWindowExW(0, WINDOW_CLASS, L"AndroidPort Settings", style, CW_USEDEFAULT, CW_USEDEFAULT,
-                         frame.right - frame.left, frame.bottom - frame.top, NULL, NULL, instance, NULL))
-        return 1;
-    ShowWindow(window, show);
-    SetForegroundWindow(window);
-    while (GetMessageW(&message, NULL, 0, 0) > 0) {
-        if (!IsDialogMessageW(window, &message)) {
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
-    }
+    gtk_init(&argc, &argv);
+    main_window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_window_set_title(GTK_WINDOW(main_window), "AndroidPort Settings");
+    gtk_window_set_default_size(GTK_WINDOW(main_window), 500, 470);
+    gtk_window_set_resizable(GTK_WINDOW(main_window), FALSE);
+    g_signal_connect(main_window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
+
+    vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_container_set_border_width(GTK_CONTAINER(vbox), 8);
+    notebook = gtk_notebook_new();
+    gtk_notebook_append_page(GTK_NOTEBOOK(notebook), build_modem_page(), gtk_label_new("Modem"));
+    gtk_notebook_append_page(GTK_NOTEBOOK(notebook), build_calls_page(), gtk_label_new("Calls"));
+    gtk_notebook_append_page(GTK_NOTEBOOK(notebook), build_adb_page(), gtk_label_new("ADB"));
+    gtk_notebook_append_page(GTK_NOTEBOOK(notebook), build_shortcuts_page(), gtk_label_new("Shortcuts"));
+    gtk_notebook_append_page(GTK_NOTEBOOK(notebook), build_about_page(), gtk_label_new("About"));
+    g_signal_connect(notebook, "switch-page", G_CALLBACK(on_page_switch), NULL);
+
+    status_label = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(status_label), 0.0f);
+    gtk_box_pack_start(GTK_BOX(vbox), notebook, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(vbox), status_label, FALSE, FALSE, 2);
+    gtk_container_add(GTK_CONTAINER(main_window), vbox);
+
+    load_modem();
+    g_timeout_add(1500, on_timer, NULL);
+    gtk_widget_show_all(main_window);
+    gtk_main();
     return 0;
 }

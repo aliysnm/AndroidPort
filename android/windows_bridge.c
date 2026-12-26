@@ -1,144 +1,159 @@
-#define COBJMACROS
-#define INITGUID
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <objbase.h>
-#include <locationapi.h>
+#define _GNU_SOURCE
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <wchar.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "windows_bridge.h"
 
-#define BATTERY_UNKNOWN 1
-#define BATTERY_CHARGING 2
-#define BATTERY_DISCHARGING 3
-#define BATTERY_NOT_CHARGING 4
-#define BATTERY_FULL 5
-
-static ILocation *location;
+static int read_text_file(const char *path, char *out, size_t size)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f)
+        return 0;
+    if (!fgets(out, (int) size, f)) {
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    out[strcspn(out, "\r\n")] = 0;
+    return 1;
+}
 
 void compat_power_status(CompatPower *power)
 {
-    SYSTEM_POWER_STATUS status;
     const char *fake = getenv("ANDROIDPORT_FAKE_BATTERY");
-    if (fake) {
+    DIR *dir;
+    struct dirent *ent;
+    int found_bat = 0;
+    int ac_online = 0;
+    power->plugged = 1;
+    power->status = 5;
+    power->present = 1;
+    power->level = 100;
+    if (fake && *fake) {
+        int val = atoi(fake);
+        if (val < 0)
+            val = 0;
+        if (val > 100)
+            val = 100;
         power->plugged = 0;
-        power->status = BATTERY_DISCHARGING;
+        power->status = 3;
         power->present = 1;
-        power->level = atoi(fake);
+        power->level = val;
         return;
     }
-    power->plugged = 1;
-    power->status = BATTERY_UNKNOWN;
-    power->present = 0;
-    power->level = 100;
-    if (!GetSystemPowerStatus(&status) || (status.BatteryFlag & 128) || status.BatteryLifePercent > 100)
+    dir = opendir("/sys/class/power_supply");
+    if (!dir)
         return;
-    power->present = 1;
-    power->plugged = status.ACLineStatus == 1;
-    power->level = status.BatteryLifePercent < 1 ? 1 : status.BatteryLifePercent;
-    if (!power->plugged)
-        power->status = BATTERY_DISCHARGING;
-    else if (status.BatteryFlag != 255 && (status.BatteryFlag & 8))
-        power->status = BATTERY_CHARGING;
-    else
-        power->status = power->level >= 100 ? BATTERY_FULL : BATTERY_NOT_CHARGING;
+    while ((ent = readdir(dir)) != NULL) {
+        char p[512];
+        char type[64];
+        char val[64];
+        if (ent->d_name[0] == '.')
+            continue;
+        snprintf(p, sizeof(p), "/sys/class/power_supply/%s/type", ent->d_name);
+        if (!read_text_file(p, type, sizeof(type)))
+            continue;
+        if (!strcmp(type, "Mains")) {
+            snprintf(p, sizeof(p), "/sys/class/power_supply/%s/online", ent->d_name);
+            if (read_text_file(p, val, sizeof(val)) && atoi(val) != 0)
+                ac_online = 1;
+        } else if (!strcmp(type, "Battery") && !found_bat) {
+            found_bat = 1;
+            snprintf(p, sizeof(p), "/sys/class/power_supply/%s/capacity", ent->d_name);
+            if (read_text_file(p, val, sizeof(val))) {
+                int lvl = atoi(val);
+                if (lvl < 0)
+                    lvl = 0;
+                if (lvl > 100)
+                    lvl = 100;
+                power->level = lvl;
+            }
+            snprintf(p, sizeof(p), "/sys/class/power_supply/%s/status", ent->d_name);
+            if (read_text_file(p, val, sizeof(val))) {
+                if (!strcmp(val, "Charging")) {
+                    power->plugged = 1;
+                    power->status = 2;
+                } else if (!strcmp(val, "Full")) {
+                    power->plugged = 1;
+                    power->status = 5;
+                } else if (!strcmp(val, "Discharging")) {
+                    power->plugged = 0;
+                    power->status = 3;
+                } else {
+                    power->plugged = ac_online;
+                    power->status = 4;
+                }
+            }
+        }
+    }
+    closedir(dir);
+    if (!found_bat) {
+        power->plugged = 1;
+        power->status = 5;
+        power->present = 1;
+        power->level = 100;
+    }
 }
+
+static int fake_location = 0;
 
 int compat_location_open(void)
 {
-    CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    if (getenv("ANDROIDPORT_FAKE_LOCATION"))
-        return 1;
-    if (!location && FAILED(CoCreateInstance(&CLSID_Location, NULL, CLSCTX_INPROC_SERVER, &IID_ILocation, (void **) &location))) {
-        location = NULL;
-        return 0;
-    }
-    ILocation_SetReportInterval(location, &IID_ILatLongReport, 1000);
-    return 1;
+    const char *fake = getenv("ANDROIDPORT_FAKE_LOCATION");
+    fake_location = (fake && atoi(fake) != 0) ? 1 : 0;
+    return fake_location;
 }
 
 int compat_location_read(CompatFix *fix)
 {
-    ILocationReport *report = NULL;
-    ILatLongReport *position = NULL;
-    LOCATION_REPORT_STATUS status = REPORT_NOT_SUPPORTED;
-    int found = 0;
-    if (getenv("ANDROIDPORT_FAKE_LOCATION")) {
-        fix->latitude = 41.0082;
-        fix->longitude = 28.9784;
-        fix->altitude = 40;
-        fix->accuracy = 50;
-        return 1;
-    }
-    if (!location || FAILED(ILocation_GetReportStatus(location, &IID_ILatLongReport, &status)) || status != REPORT_RUNNING)
+    if (!fake_location || !fix)
         return 0;
-    if (FAILED(ILocation_GetReport(location, &IID_ILatLongReport, &report)) || !report)
-        return 0;
-    if (SUCCEEDED(ILocationReport_QueryInterface(report, &IID_ILatLongReport, (void **) &position))) {
-        DOUBLE latitude = 0, longitude = 0, altitude = 0, radius = 0;
-        if (SUCCEEDED(ILatLongReport_GetLatitude(position, &latitude)) && SUCCEEDED(ILatLongReport_GetLongitude(position, &longitude))) {
-            if (FAILED(ILatLongReport_GetAltitude(position, &altitude)))
-                altitude = 0;
-            if (FAILED(ILatLongReport_GetErrorRadius(position, &radius)))
-                radius = 1000;
-            fix->latitude = latitude;
-            fix->longitude = longitude;
-            fix->altitude = altitude;
-            fix->accuracy = (float) radius;
-            found = 1;
-        }
-        ILatLongReport_Release(position);
-    }
-    ILocationReport_Release(report);
-    return found;
+    fix->latitude = 41.0082;
+    fix->longitude = 28.9784;
+    fix->altitude = 30.0;
+    fix->accuracy = 15.0f;
+    return 1;
 }
 
 void compat_location_close(void)
 {
-    if (location) {
-        ILocation_Release(location);
-        location = NULL;
-    }
+    fake_location = 0;
 }
 
-#define ERASE_PATH 2048
-
-static void erase_contents(const wchar_t *folder)
+static void erase_tree(const char *path, int depth)
 {
-    wchar_t pattern[ERASE_PATH], child[ERASE_PATH];
-    WIN32_FIND_DATAW info;
-    HANDLE search;
-    _snwprintf(pattern, ERASE_PATH, L"%ls\\*", folder);
-    pattern[ERASE_PATH - 1] = 0;
-    search = FindFirstFileW(pattern, &info);
-    if (search == INVALID_HANDLE_VALUE)
+    DIR *dir = opendir(path);
+    struct dirent *ent;
+    if (!dir || depth > 32) {
+        if (dir)
+            closedir(dir);
         return;
-    do {
-        if (!wcscmp(info.cFileName, L".") || !wcscmp(info.cFileName, L".."))
+    }
+    while ((ent = readdir(dir)) != NULL) {
+        char child[4096];
+        struct stat st;
+        if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, ".."))
             continue;
-        _snwprintf(child, ERASE_PATH, L"%ls\\%ls", folder, info.cFileName);
-        child[ERASE_PATH - 1] = 0;
-        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            if (!(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
-                erase_contents(child);
-            SetFileAttributesW(child, FILE_ATTRIBUTE_NORMAL);
-            RemoveDirectoryW(child);
+        snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
+        if (lstat(child, &st) == 0 && S_ISDIR(st.st_mode)) {
+            erase_tree(child, depth + 1);
+            rmdir(child);
         } else {
-            SetFileAttributesW(child, FILE_ATTRIBUTE_NORMAL);
-            DeleteFileW(child);
+            unlink(child);
         }
-    } while (FindNextFileW(search, &info));
-    FindClose(search);
+    }
+    closedir(dir);
 }
 
 void compat_erase_storage(void)
 {
-    wchar_t image[ERASE_PATH], full[ERASE_PATH], folder[ERASE_PATH];
-    DWORD length = GetEnvironmentVariableW(L"COMPAT_ROOT", image, ERASE_PATH);
-    if (!length || length >= ERASE_PATH || !GetFullPathNameW(image, ERASE_PATH, full, NULL))
+    const char *root = getenv("COMPAT_ROOT");
+    char sdcard[4096];
+    if (!root || !*root)
         return;
-    _snwprintf(folder, ERASE_PATH, L"\\\\?\\%ls\\storage\\sdcard", full);
-    folder[ERASE_PATH - 1] = 0;
-    erase_contents(folder);
+    snprintf(sdcard, sizeof(sdcard), "%s/storage/sdcard", root);
+    erase_tree(sdcard, 0);
 }

@@ -1,126 +1,125 @@
-# AndroidPort
+# AndroidPort (Linux)
 
-Android 4.4.2 (KitKat) userland running on Windows as native 32-bit Windows programs. There is no emulator and no virtual machine: Dalvik, binder, the framework services, the compositor and the apps run as ordinary Windows processes.
+Android 4.4.2 (KitKat) userland running natively on Linux as 32-bit userland processes with 64-bit host tools. There is no emulator and no virtual machine: Dalvik, Binder (`binderd`), the framework services, SurfaceFlinger (`surfaced`), and Android apps run as ordinary Linux processes.
 
-The idea comes from Windroy (Android 4.0.3 built with MinGW). No Windroy code or files are used.
+Linux version made by **gokayly**, ported from the original Windows [AndroidPort](https://github.com/aliysnm/AndroidPort) project by **aliysnm** (Apache License 2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
 
 ## What works
 
-- `Android.exe` opens a tablet window with the stock launcher and stock apps.
-- Mouse and keyboard input, sound, networking, keyboard suggestions.
-- Android follows the window size: resize or maximize the window and it adapts without restarting. F11 toggles full screen.
-- The stock "android" boot animation is shown while the system starts. A `bootanimation.zip` in the standard Android format, placed in `image\system\media` or `image\data\local`, replaces it.
-- The screen is composed and presented with Direct3D 9.
-- OpenGL ES 1.1 and 2.0 for apps, translated to the OpenGL driver of the PC by the translator from the Android emulator sources. Checked on Intel HD Graphics 4000 only.
-- Quick settings panel.
-- Power off, restart, safe mode and factory data reset started inside Android work (see "Power and reset").
-- The battery indicator follows the Windows battery. A PC without a battery is shown as plugged in.
-- Location (the Android GPS provider) comes from the Windows location service, so its accuracy is whatever Windows provides.
-- APK installation: drop an APK on the window or run `Android.exe app.apk`. Apps must support Android 4.4 (API 19) or older.
-- adb: `shell`, `install`, `uninstall`, `push`, `pull` and `logcat` work with the adb from the Android platform tools.
-- Camera: preview, photos, video recording (480p by default, 720p selectable) and video playback.
+- Launches a native Linux tablet window (SDL2) or standalone clickable `.AppImage` (`AndroidPort-Linux-x86_64.AppImage`) with the stock Android 4.4.2 launcher and apps.
+- Mouse and keyboard input, PulseAudio / PipeWire audio, networking, and keyboard suggestions.
+- Dynamic window resize and maximize without restarting; `F11` or `Alt+Enter` toggles full screen.
+- Stock Android boot logo and boot animation (`bootanimation.zip` supported in `image/system/media` or `image/data/local`).
+- OpenGL ES 1.1 and 2.0 translated to host OpenGL (GLX/Mesa, with bundled 32-bit Mesa fallback inside the AppImage for systems without 32-bit host OpenGL libraries).
+- Unprivileged Linux IPC: Unix domain sockets, `memfd_create` / `shm_open` shared memory, `SCM_RIGHTS` descriptor passing, and `pidfd_open` binder death notifications (no root or kernel binder module required).
+- Power off, restart, safe mode, and factory data reset from inside Android.
+- Battery status read from `/sys/class/power_supply`.
+- APK installation: drag and drop an `.apk` onto the window, or pass it on the command line.
+- `adb` (`shell`, `install`, `uninstall`, `push`, `pull`, `logcat`) listening on `127.0.0.1:5555`.
+- V4L2 webcam preview/photo capture and FFmpeg video playback/recording.
+- Native GTK3 host Settings window (`Ctrl+Shift+S` or `--settings`) with virtual modem, virtual calls, ADB management, shortcuts, and credits.
 
 ## Known limitations
 
-- Panorama mode is removed from the camera app.
-- The normal Android interface is drawn on the CPU. Only apps that use OpenGL ES themselves use the graphics card.
-- No OpenGL ES 3.0, and no OpenGL drawing into a `TextureView` or `SurfaceTexture`.
-- OpenGL ES needs a working OpenGL driver; it may fail in virtual machines and remote desktop sessions.
-- The video frame rate depends on free CPU time and drops well below 30 fps on a busy two-core machine.
-- WebView does not work: the stock engine (libwebviewchromium.so) is a Linux library. The Browser app and web pages inside apps will not open.
-- Only the preview has been checked with a real webcam; the microphone has not been tested.
-- APKs that ship Linux native libraries (`.so`) do not run, which includes most large games.
-- The adb shell is a small built-in shell, not the Android one: no scripting, and only the common commands.
-- No `adb forward`, `adb screencap` or Java debugging from Android Studio.
-- No real telephony (see "Virtual calls"), Bluetooth, sensors or Google Play services.
-- The Java framework comes from the Android 4.4.2 system image, the native code from the 4.4.4 sources.
-- A full build from a clean copy of this repository has been verified with the AOSP sources already fetched; the fetch script itself has not been re-run from scratch.
+- Panorama mode is removed from the stock camera app.
+- The normal Android UI is drawn on the CPU; OpenGL ES is used by apps that render with GLES directly.
+- No OpenGL ES 3.0, and no OpenGL drawing into `TextureView` or `SurfaceTexture`.
+- Stock WebView (`libwebviewchromium.so`) targets Android Bionic and is not supported.
+- APKs shipping Android Bionic native libraries (`.so`) will not load.
+- Requires an x86_64 Linux kernel with 32-bit IA32 emulation (`CONFIG_IA32_EMULATION=y`) and 32-bit glibc (`ld-linux.so.2`).
+- No real telephony, Bluetooth, hardware sensors, or Google Play services.
+- The Java framework comes from the Android 4.4.2 x86 system image; native code is built from AOSP 4.4.4 sources.
 
-## Requirements
+## Requirements (Building on a Linux PC)
 
-- Windows 10 or 11, about 8 GB of free disk space, 8 GB of RAM.
-- Python 3.7 or newer (required by the build) and Git (to fetch the sources). A JDK is only needed for the test scripts. Ninja comes with WinLibs.
-- WinLibs MinGW-w64 GCC 16.2.0 i686 (posix, dwarf, UCRT, r3), extracted to `tools\mingw32`.
-  Archive `winlibs-i686-posix-dwarf-gcc-16.2.0-mingw-w64ucrt-14.0.0-r3.7z` from https://github.com/brechtsanders/winlibs_mingw/releases
-  SHA-256 `e7579b167bce7f16358874133eac11dc369eb02f1735ec33695d4f5b0da77fda`
-
-## Sources and system image
-
-Third-party sources and images are not part of this repository. The exception is the public-domain IANA time zone database in `image/factory/misc/zoneinfo`, next to the default settings used on first boot.
-
-1. AOSP sources: `powershell -ExecutionPolicy Bypass -File scripts\fetch_sources.ps1`
-2. Stock system image (subject to the Android SDK license): https://dl.google.com/android/repository/sys-img/android/x86-19_r06.zip
-   SHA-1 `2ac82153aae97f7eae4c5a0761224fe04321d03d`
-3. Unzip it and extract `system.img`: `python -I scripts\extract_ext4.py <path to system.img> image\system`.
-4. Optional stock sounds: `scripts\add_sounds.ps1`.
+- x86_64 Linux (tested on Ubuntu 24.04 and Fedora 45; scripts support Debian/Ubuntu, Fedora, and Arch Linux).
+- About 10 GB of free disk space during build (AOSP sources + system image + build outputs) and 8 GB of RAM.
+- 32-bit C/C++ multilib toolchain (`gcc -m32`, `g++ -m32`), `ninja`, `python3`, `git`, `curl`, `unzip`, `pkg-config`, `patchelf`, `binutils`.
+- 64-bit development headers: GTK3, OpenSSL (`libcrypto`), SDL2, libpng, libjpeg, zlib, OpenGL, X11, FFmpeg (`libavformat`, `libavcodec`, `libswscale`, `libswresample`, `libavutil`).
+- 32-bit runtime libraries: SDL2, libpng, libjpeg, zlib, OpenGL/Mesa DRI, X11, PulseAudio, and 32-bit FFmpeg libraries.
 
 ## Build and run
 
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\build_all.ps1
+### 1. Install dependencies
+
+```bash
+chmod +x build-linux.sh linux_build/*.sh
+./linux_build/setup_deps.sh
 ```
 
-```powershell
-.\Android.exe
+On Debian/Ubuntu, `setup_deps.sh` installs 64-bit `-dev` headers alongside 32-bit runtime libraries (`:i386`) to avoid multiarch `-dev` conflicts (such as `libsdl2-dev:i386` on Ubuntu 24.04). `linux_build/build_all.py` automatically creates local 32-bit linker symlinks and safe header symlinks inside `output/` without touching `/usr`.
+
+### 2. Fetch sources, compile everything, and package the AppImage
+
+```bash
+./build-linux.sh
 ```
 
-Close the Android window before building, because loaded DLL and jar files cannot be overwritten. User data lives in `image\data` and is created from `image\factory` on first run.
+Useful build flags:
+- `./build-linux.sh --deps`: install dependencies first, then fetch, build, and package.
+- `./build-linux.sh --no-appimage`: build directly into `output/` without packaging an `.AppImage`.
+- `./build-linux.sh --skip-fetch`: skip fetching if `src/` and `image/system` are already present.
+- `./build-linux.sh --appimage-only`: repackage `output/AndroidPort-Linux-x86_64.AppImage` from an existing build.
+- `python3 linux_build/build_all.py <step>`: rebuild a single component (`dexdump`, `dalvik`, `javacore`, `binder`, `skia`, `crypto`, `gui`, `camera`, `audio`, `gles`, `android`, `services`, `latinime`, `surface`, `daemons`, `host_tools`).
 
-The camera build step adapts the stock camera app (panorama button removed, 480p default video quality). The untouched app is kept in `downloads\stock-apps`.
+### 3. Run
 
-## Power and reset
+Using the standalone AppImage (recommended — click it in your file manager or run from terminal):
 
-- **Power off** in the power menu (hold `F12`) closes the Android window.
-- **Safe mode** (long press "Power off") restarts Android with downloaded apps disabled. Restart again to leave it.
-- **Factory data reset** (Settings, Backup & reset) deletes installed apps, app data, accounts and settings, then boots as on first run. Files in `image\storage\sdcard` are deleted only if "Erase SD card" is checked. Screen size and virtual modem settings are kept. It cannot be undone.
-- `reboot`, `reboot -p` and `reboot recovery` work in the adb shell, as does `adb reboot`.
-
-## Settings
-
-Press `Ctrl+Shift+S` in the Android window, or run `Android.exe --settings`.
-
-- **Modem:** turn the virtual modem on or off, and set the operator name, network code, network type, signal strength and how long outgoing calls ring before they are answered.
-- **Calls:** ring Android from any number, or hang up.
-- **ADB:** turn adb on or off, see and revoke allowed computers, and read the history of connections, commands and file transfers.
-- **Shortcuts:** the keyboard and mouse shortcuts of the Android window.
-- **About:** credits.
-
-Modem settings are stored in `image\data\modem.conf`, the adb history in `image\data\misc\adb\history.log`.
-
-## adb
-
-Start Android, then connect with the adb from the Android platform tools:
-
-```powershell
-adb connect 127.0.0.1:5555
+```bash
+./output/AndroidPort-Linux-x86_64.AppImage
 ```
 
-The first connection from a computer opens a window that asks whether to allow debugging. Accepted keys are stored in `image\data\misc\adb\adb_keys`; remove them in the settings window or delete that file to forget them.
+Or run directly from the build tree without packaging:
 
-`adbd` listens on `127.0.0.1` only. Set `ADBD_PORT` to use another port, or create an empty file `image\data\misc\adb\disabled` to turn adb off.
-
-The shell shows the Android folders only and can write to `/data`, `/cache`, `/storage` and `/mnt`.
-
-## Virtual calls
-
-A built-in virtual modem lets the stock phone app work without any hardware. With Android running:
-
-```
-Android.exe --call 05550000000
-Android.exe --hangup
+```bash
+./output/bin64/Android
 ```
 
-`--call` makes Android ring as if that number were calling. Calls placed from the dialer connect after a few seconds. No real call is made, and calls carry no audio.
+When running as an AppImage, writable user data and logs are stored in `~/.local/share/AndroidPort` (overridable via `ANDROIDPORT_HOME`).
 
-## Options
+## Settings, ADB, and virtual calls
 
-- `build_owner.txt` (optional, one line): the owner part of the build number, shown as `owner@model`. The model number is read from the PC. The same build number is used for the system app versions, the build fingerprint, the kernel line and the baseband version.
-- `ANDROIDPORT_FAKE_CAMERA=1`: use a generated test picture instead of a webcam.
-- `ANDROIDPORT_FAKE_LOCATION=1`: report a fixed test position.
-- `ANDROIDPORT_FAKE_BATTERY=42`: report a discharging battery at the given level.
+- **Settings window:** press `Ctrl+Shift+S` inside Android, or run:
+  ```bash
+  ./output/AndroidPort-Linux-x86_64.AppImage --settings
+  ```
+- **Install an APK:** drag and drop an `.apk` onto the window, or run:
+  ```bash
+  ./output/AndroidPort-Linux-x86_64.AppImage /path/to/app.apk
+  ```
+- **ADB:**
+  ```bash
+  adb connect 127.0.0.1:5555
+  ```
+- **Virtual calls:**
+  ```bash
+  ./output/AndroidPort-Linux-x86_64.AppImage --call 05550000000
+  ./output/AndroidPort-Linux-x86_64.AppImage --hangup
+  ```
 
-## Licensing
+## Shortcuts
 
-The program icon is the Android robot, taken from the system image when the project is built. The Android robot is reproduced or modified from work created and shared by Google and used according to terms described in the Creative Commons 3.0 Attribution License. Android is a trademark of Google LLC. This project is not affiliated with or endorsed by Google.
+- `Esc` or right click: Back
+- `F1` or middle click: Home
+- `F2`: Menu
+- `F3`: Recent apps
+- `F4`: Search
+- `F9` / `F10`: Volume down / up
+- `F11` or `Alt+Enter`: Full screen
+- `F12`: Power button
+- `Ctrl+Shift+S`: Host settings window
 
-AOSP components keep their own licenses (mostly Apache 2.0). The code written for this project is licensed under the Apache License 2.0 (`LICENSE`). If you redistribute it, keep the `NOTICE` file, which credits aliysnm.
+## Environment options
+
+- `ANDROIDPORT_HOME`: custom directory for writable Android data and logs.
+- `ANDROIDPORT_FAKE_CAMERA=1`: use a generated test frame instead of a V4L2 webcam.
+- `ANDROIDPORT_FAKE_LOCATION=1`: report a fixed test location.
+- `ANDROIDPORT_FAKE_BATTERY=42`: report a discharging battery at the given percentage.
+- `ADBD_PORT`: override the default ADB TCP port (`5555`).
+
+## Attribution and license
+
+Original **AndroidPort** is Copyright 2026 **aliysnm** (<https://github.com/aliysnm/AndroidPort>) and licensed under the **Apache License, Version 2.0**.
+
+Linux port by **gokayly**, distributed under the same **Apache License, Version 2.0**. All redistributions must retain [LICENSE](LICENSE) and [NOTICE](NOTICE) with credit to **aliysnm**.

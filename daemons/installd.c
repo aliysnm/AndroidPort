@@ -46,7 +46,7 @@ static int valid_pkg_name(const char *itemName)
 
 static void dirPath(const char *file_path)
 {
-    mkdir(file_path);
+    mkdir(file_path, 0755);
 }
 
 static void clear_dir(const char *file_path, int depth)

@@ -1,5 +1,10 @@
+#ifdef _WIN32
 #define EXPORT_API __declspec(dllexport)
 #define EGL_CALL __stdcall
+#else
+#define EXPORT_API __attribute__((visibility("default")))
+#define EGL_CALL
+#endif
 
 EXPORT_API int EGL_CALL eglGetError(void) { return 0x3000; }
 EXPORT_API void *EGL_CALL eglGetDisplay(void *display) { (void) display; return 0; }

@@ -1,16 +1,21 @@
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#define _GNU_SOURCE
 #include <errno.h>
-#include <process.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
-#include "../compat/include/private_pipe.h"
-
-typedef unsigned int uid_t;
-
+#include <sys/un.h>
+#include <unistd.h>
 #include <linux/binder.h>
 #include "protocol.h"
 
@@ -88,6 +93,8 @@ typedef struct BufferNode {
     Transaction *txn;
     BinderNode *dest;
     int async_list;
+    int held_fds[CB_MAX_FDS];
+    uint32_t held_fd_count;
 } BufferNode;
 
 struct Transaction {
@@ -117,11 +124,12 @@ struct BinderThread {
 
 struct BinderProcess {
     Liste bag;
-    DWORD pid;
-    HANDLE winHandle;
+    pid_t pid;
+    int pidfd;
     uint32_t uid;
     uint32_t map_base;
     uint32_t map_size;
+    unsigned char *local_map;
     Liste threads;
     Liste nodes;
     Liste refs;
@@ -136,8 +144,8 @@ struct BinderProcess {
     int refCount;
 };
 
-static CRITICAL_SECTION lockObj;
-static CONDITION_VARIABLE wasChanged;
+static pthread_mutex_t lockObj = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t wasChanged = PTHREAD_COND_INITIALIZER;
 static Liste processes;
 static BinderNode *manager;
 
@@ -175,7 +183,7 @@ static void list_remove(Liste *l)
 static void enqueue_work(Liste *queue, WorkItem *work)
 {
     list_append(queue, &work->bag);
-    WakeAllConditionVariable(&wasChanged);
+    pthread_cond_broadcast(&wasChanged);
 }
 
 static BinderNode *find_node(BinderProcess *process, uint32_t ptrVal)
@@ -339,20 +347,14 @@ static void dec_ref(Ref *r, int strong)
         delete_ref(r);
 }
 
-static int read_remote(BinderProcess *s, uint32_t addr, void *dest, uint32_t span)
+static int write_target_map(BinderProcess *s, uint32_t offset, const void *srcRef, uint32_t span)
 {
-    SIZE_T bytesRead = 0;
     if (!span)
         return 1;
-    return ReadProcessMemory(s->winHandle, (const void *) (uintptr_t) addr, dest, span, &bytesRead) && bytesRead == span;
-}
-
-static int write_remote(BinderProcess *s, uint32_t addr, const void *srcRef, uint32_t span)
-{
-    SIZE_T written = 0;
-    if (!span)
-        return 1;
-    return WriteProcessMemory(s->winHandle, (void *) (uintptr_t) addr, srcRef, span, &written) && written == span;
+    if (!s->local_map || offset > s->map_size || span > s->map_size - offset)
+        return 0;
+    memcpy(s->local_map + offset, srcRef, span);
+    return 1;
 }
 
 static BufferNode *alloc_binder_buf(BinderProcess *s, uint32_t payload_size, uint32_t offsetList_size, int async_list)
@@ -362,7 +364,7 @@ static BufferNode *alloc_binder_buf(BinderProcess *s, uint32_t payload_size, uin
     uint32_t candidate = 0;
     Liste *l;
     BufferNode *t;
-    if (payload_size > s->map_size || offsetList_size > s->map_size || wanted > s->map_size)
+    if (!s->local_map || payload_size > s->map_size || offsetList_size > s->map_size || wanted > s->map_size)
         return NULL;
     span = ALIGN_UP((uint32_t) wanted, 8);
     if (!span)
@@ -394,6 +396,11 @@ static BufferNode *alloc_binder_buf(BinderProcess *s, uint32_t payload_size, uin
 
 static void free_binder_buf(BufferNode *t)
 {
+    uint32_t i;
+    for (i = 0; i < t->held_fd_count; i++) {
+        if (t->held_fds[i] >= 0)
+            close(t->held_fds[i]);
+    }
     list_remove(&t->bag);
     free(t->copyBuf);
     free(t);
@@ -445,7 +452,7 @@ static void send_failed_reply(Transaction *t, uint32_t kod)
             if (dest->err == BR_OK) {
                 pop_txn(dest, t);
                 dest->err = kod;
-                WakeAllConditionVariable(&wasChanged);
+                pthread_cond_broadcast(&wasChanged);
             }
             return;
         } else {
@@ -458,18 +465,19 @@ static void send_failed_reply(Transaction *t, uint32_t kod)
     }
 }
 
-static const struct ub_fd *find_fd(const struct ub_fd *fds, uint32_t itemCount, long fd)
+static int find_recv_fd(const struct ub_fd *fds, const int *recv_fds, uint32_t itemCount, long fd)
 {
     uint32_t i;
     for (i = 0; i < itemCount; i++) {
         if (fds[i].fd == fd)
-            return &fds[i];
+            return recv_fds[i];
     }
-    return NULL;
+    return -1;
 }
 
 static void do_txn(BinderProcess *s, BinderThread *thread, const struct binder_transaction_data *tr, int response,
-                      const struct ub_fd *fds, uint32_t fd_count)
+                   const unsigned char *payload_data, const unsigned char *offsets_data,
+                   const struct ub_fd *fds, const int *recv_fds, uint32_t fd_count)
 {
     Transaction *t = NULL;
     Transaction *replied_txn = NULL;
@@ -550,9 +558,10 @@ static void do_txn(BinderProcess *s, BinderThread *thread, const struct binder_t
         node_inc_ref(target_node, 1, 0, NULL);
 
     offsetList = (uint32_t *) (buf->copyBuf + ALIGN_UP(buf->payload_size, 4));
-    if (!read_remote(s, (uint32_t) (uintptr_t) tr->data.ptr.buffer, buf->copyBuf, buf->payload_size) ||
-        !read_remote(s, (uint32_t) (uintptr_t) tr->data.ptr.offsets, offsetList, buf->offsetList_size))
-        goto err_buf;
+    if (buf->payload_size)
+        memcpy(buf->copyBuf, payload_data, buf->payload_size);
+    if (buf->offsetList_size)
+        memcpy(offsetList, offsets_data, buf->offsetList_size);
 
     offset_count = buf->offsetList_size / sizeof(uint32_t);
     for (i = 0; i < offset_count; i++) {
@@ -600,21 +609,24 @@ static void do_txn(BinderProcess *s, BinderThread *thread, const struct binder_t
                 inc_ref(newVal, strong, NULL);
             }
         } else if (n->type == BINDER_TYPE_FD) {
-            const struct ub_fd *record = find_fd(fds, fd_count, n->handle);
-            HANDLE copyBuf = NULL;
+            int src_fd = find_recv_fd(fds, recv_fds, fd_count, n->handle);
+            int dup_fd;
             if (response ? !(replied_txn->flagSet & TF_ACCEPT_FDS) : !target_node->accept_fds)
                 goto err_buf;
-            if (!record || !DuplicateHandle(s->winHandle, (HANDLE) (uintptr_t) record->winHandle, target_process->winHandle,
-                                           &copyBuf, 0, TRUE, DUPLICATE_SAME_ACCESS))
+            if (src_fd < 0 || buf->held_fd_count >= CB_MAX_FDS)
                 goto err_buf;
-            n->handle = (long) (intptr_t) copyBuf;
+            dup_fd = fcntl(src_fd, F_DUPFD_CLOEXEC, 0);
+            if (dup_fd < 0)
+                goto err_buf;
+            n->handle = (long) buf->held_fd_count;
+            buf->held_fds[buf->held_fd_count++] = dup_fd;
         } else {
             goto err_buf;
         }
     }
 
-    if (!write_remote(target_process, target_process->map_base + buf->pos, buf->copyBuf,
-                   ALIGN_UP(buf->payload_size, 4) + buf->offsetList_size))
+    if (!write_target_map(target_process, buf->pos, buf->copyBuf,
+                          ALIGN_UP(buf->payload_size, 4) + buf->offsetList_size))
         goto err_buf;
 
     queue = target_thread ? &target_thread->todo : &target_process->todo;
@@ -686,10 +698,12 @@ static void free_user_buf(BinderProcess *s, BinderThread *thread, uint32_t addr)
     free_binder_buf(t);
 }
 
-static int writeOut(BinderProcess *s, BinderThread *thread, uint32_t addr, long span, long *consumed,
-               const struct ub_fd *fds, uint32_t fd_count)
+static int writeOut(BinderProcess *s, BinderThread *thread, const unsigned char *wbuf, uint32_t wlen,
+                    uint32_t *consumed, const unsigned char *pbuf, uint32_t plen,
+                    const struct ub_fd *fds, const int *recv_fds, uint32_t fd_count)
 {
-    while (*consumed < span && thread->err == BR_OK) {
+    uint32_t ppos = 0;
+    while (*consumed < wlen && thread->err == BR_OK) {
         uint32_t run_command;
         union {
             struct binder_transaction_data tr;
@@ -697,13 +711,13 @@ static int writeOut(BinderProcess *s, BinderThread *thread, uint32_t addr, long 
             uint32_t itemCount[4];
         } payload;
         uint32_t payload_size;
-        if (!read_remote(s, addr + *consumed, &run_command, sizeof(run_command)))
+        if (wlen - *consumed < sizeof(run_command))
             return -EFAULT;
+        memcpy(&run_command, wbuf + *consumed, sizeof(run_command));
         payload_size = _IOC_SIZE(run_command);
-        if (payload_size > sizeof(payload))
+        if (payload_size > sizeof(payload) || wlen - *consumed - sizeof(run_command) < payload_size)
             return -EINVAL;
-        if (!read_remote(s, addr + *consumed + sizeof(run_command), &payload, payload_size))
-            return -EFAULT;
+        memcpy(&payload, wbuf + *consumed + sizeof(run_command), payload_size);
         *consumed += sizeof(run_command) + payload_size;
 
         switch (run_command) {
@@ -747,9 +761,16 @@ static int writeOut(BinderProcess *s, BinderThread *thread, uint32_t addr, long 
             free_user_buf(s, thread, payload.itemCount[0]);
             break;
         case BC_TRANSACTION:
-        case BC_REPLY:
-            do_txn(s, thread, &payload.tr, run_command == BC_REPLY, fds, fd_count);
+        case BC_REPLY: {
+            uint32_t dsize = (uint32_t) payload.tr.data_size;
+            uint32_t osize = (uint32_t) payload.tr.offsets_size;
+            if (dsize > plen - ppos || osize > plen - ppos - dsize)
+                return -EFAULT;
+            do_txn(s, thread, &payload.tr, run_command == BC_REPLY,
+                   pbuf + ppos, pbuf + ppos + dsize, fds, recv_fds, fd_count);
+            ppos += dsize + osize;
             break;
+        }
         case BC_REGISTER_LOOPER:
             if (!(thread->loop & LOOP_ENTERED) && s->wanted) {
                 s->wanted--;
@@ -829,17 +850,19 @@ static void put_u32(unsigned char *output, uint32_t *loc, uint32_t val)
     put_bytes(output, loc, &val, sizeof(val));
 }
 
-static int readIn(BinderProcess *s, BinderThread *thread, uint32_t addr, long span, long *consumed)
+static int readIn(BinderProcess *s, BinderThread *thread, uint32_t read_cap, uint32_t prev_consumed,
+                  unsigned char *output, uint32_t *out_len, int *out_fds, uint32_t *out_fd_count)
 {
-    unsigned char output[1024];
     uint32_t loc = 0;
     uint32_t limitInfo;
     uint32_t head_pos = 0;
     int process_work;
-    if (span - *consumed < 8)
+    *out_len = 0;
+    *out_fd_count = 0;
+    if (read_cap < 8)
         return 0;
-    limitInfo = (uint32_t) (span - *consumed) < sizeof(output) ? (uint32_t) (span - *consumed) : sizeof(output);
-    if (*consumed == 0)
+    limitInfo = read_cap < 1024 ? read_cap : 1024;
+    if (prev_consumed == 0)
         put_u32(output, &loc, BR_NOOP);
     head_pos = loc;
 
@@ -860,7 +883,7 @@ retry:
     if (process_work)
         s->ready++;
     while (!s->is_dead && !thread->retCode && thread->err == BR_OK && empty(&thread->todo) && !(process_work && !empty(&s->todo)))
-        SleepConditionVariableCS(&wasChanged, &lockObj, INFINITE);
+        pthread_cond_wait(&wasChanged, &lockObj);
     if (process_work)
         s->ready--;
     if (s->is_dead)
@@ -951,6 +974,7 @@ retry:
             struct binder_transaction_data tr;
             uint32_t run_command;
             uint32_t payload;
+            uint32_t k;
             memset(&tr, 0, sizeof(tr));
             if (t->buf->dest) {
                 tr.target.ptr = (void *) (uintptr_t) t->buf->dest->ptrVal;
@@ -962,12 +986,17 @@ retry:
             tr.code = t->kod;
             tr.flags = t->flagSet;
             tr.sender_euid = t->sender_uid;
-            tr.sender_pid = t->from_thread ? (pid_t) t->from_thread->process->pid : 0;
+            tr.sender_pid = t->from_thread ? t->from_thread->process->pid : 0;
             tr.data_size = t->buf->payload_size;
             tr.offsets_size = t->buf->offsetList_size;
             payload = s->map_base + t->buf->pos;
             tr.data.ptr.buffer = (const void *) (uintptr_t) payload;
             tr.data.ptr.offsets = (const void *) (uintptr_t) (payload + ALIGN_UP(t->buf->payload_size, 4));
+            for (k = 0; k < t->buf->held_fd_count && *out_fd_count < CB_MAX_FDS; k++) {
+                out_fds[(*out_fd_count)++] = t->buf->held_fds[k];
+                t->buf->held_fds[k] = -1;
+            }
+            t->buf->held_fd_count = 0;
             put_u32(output, &loc, run_command);
             put_bytes(output, &loc, &tr, sizeof(tr));
             list_remove(&t->work.bag);
@@ -992,9 +1021,7 @@ done:
         s->wanted++;
         memcpy(output, &run_command, sizeof(run_command));
     }
-    if (!write_remote(s, addr + *consumed, output, loc))
-        return -EFAULT;
-    *consumed += (long) loc;
+    *out_len = loc;
     return 0;
 }
 
@@ -1050,7 +1077,7 @@ static void release_thread(BinderThread *thread)
         send_failed_reply(pending_reply, BR_DEAD_REPLY);
     free_work_list(&thread->todo);
     list_remove(&thread->bag);
-    WakeAllConditionVariable(&wasChanged);
+    pthread_cond_broadcast(&wasChanged);
 }
 
 static void release_process(BinderProcess *s)
@@ -1098,56 +1125,88 @@ static void release_process(BinderProcess *s)
         release_buf_objects(s, t, t->offsetList_size / sizeof(uint32_t));
         free_binder_buf(t);
     }
-    WakeAllConditionVariable(&wasChanged);
+    pthread_cond_broadcast(&wasChanged);
 }
 
 static void process_released(BinderProcess *s)
 {
     if (!--s->refCount) {
-        CloseHandle(s->winHandle);
+        if (s->local_map)
+            munmap(s->local_map, s->map_size);
+        if (s->pidfd >= 0)
+            close(s->pidfd);
         free(s);
     }
 }
 
-static unsigned __stdcall process_watcher(void *paramPtr)
+static void *process_watcher(void *paramPtr)
 {
     BinderProcess *s = (BinderProcess *) paramPtr;
-    WaitForSingleObject(s->winHandle, INFINITE);
-    EnterCriticalSection(&lockObj);
+    if (s->pidfd >= 0) {
+        struct pollfd pfd;
+        pfd.fd = s->pidfd;
+        pfd.events = POLLIN;
+        while (poll(&pfd, 1, -1) < 0 && errno == EINTR) {
+        }
+    } else {
+        while (kill(s->pid, 0) == 0 || errno == EPERM)
+            usleep(200000);
+    }
+    pthread_mutex_lock(&lockObj);
     release_process(s);
     process_released(s);
-    LeaveCriticalSection(&lockObj);
-    return 0;
+    pthread_mutex_unlock(&lockObj);
+    return NULL;
 }
 
-static BinderProcess *get_process(DWORD pid, const struct cb_request *req)
+static void attach_map(BinderProcess *s, uint32_t map_base, uint32_t map_size, int map_fd)
+{
+    void *mapped;
+    if (map_fd < 0 || !map_size || s->local_map) {
+        if (map_fd >= 0)
+            close(map_fd);
+        return;
+    }
+    mapped = mmap(NULL, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, map_fd, 0);
+    close(map_fd);
+    if (mapped == MAP_FAILED)
+        return;
+    s->map_base = map_base;
+    s->map_size = map_size;
+    s->local_map = (unsigned char *) mapped;
+}
+
+static int open_pidfd(pid_t pid)
+{
+#ifdef SYS_pidfd_open
+    return (int) syscall(SYS_pidfd_open, pid, 0);
+#else
+    (void) pid;
+    return -1;
+#endif
+}
+
+static BinderProcess *get_process(pid_t pid, const struct cb_request *req, int map_fd)
 {
     Liste *l;
     BinderProcess *s;
-    HANDLE watcher;
+    pthread_t watcher;
     for (l = processes.nextItem; l != &processes; l = l->nextItem) {
         s = CONTAINER_OF(l, BinderProcess, bag);
         if (s->pid == pid) {
-            if (!s->map_base) {
-                s->map_base = req->map_base;
-                s->map_size = req->map_size;
-            }
+            attach_map(s, req->map_base, req->map_size, map_fd);
             return s;
         }
     }
     s = (BinderProcess *) calloc(1, sizeof(*s));
-    if (!s)
-        return NULL;
-    s->pid = pid;
-    s->winHandle = OpenProcess(SYNCHRONIZE | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION |
-                             PROCESS_DUP_HANDLE, FALSE, pid);
-    if (!s->winHandle) {
-        free(s);
+    if (!s) {
+        if (map_fd >= 0)
+            close(map_fd);
         return NULL;
     }
+    s->pid = pid;
+    s->pidfd = open_pidfd(pid);
     s->uid = req->uid;
-    s->map_base = req->map_base;
-    s->map_size = req->map_size;
     list_init(&s->threads);
     list_init(&s->nodes);
     list_init(&s->refs);
@@ -1155,40 +1214,154 @@ static BinderProcess *get_process(DWORD pid, const struct cb_request *req)
     list_init(&s->todo);
     list_init(&s->delivered_deaths);
     s->refCount = 1;
+    attach_map(s, req->map_base, req->map_size, map_fd);
     list_append(&processes, &s->bag);
-    watcher = (HANDLE) _beginthreadex(NULL, 0, process_watcher, s, 0, NULL);
-    if (watcher)
-        CloseHandle(watcher);
+    if (pthread_create(&watcher, NULL, process_watcher, s) == 0)
+        pthread_detach(watcher);
     return s;
 }
 
-static int read_full(HANDLE pipeHandle, void *dest, DWORD span)
+static int read_full(int sock, void *dest, size_t span)
 {
-    char *p = (char *) dest;
+    unsigned char *p = (unsigned char *) dest;
     while (span) {
-        DWORD bytesRead = 0;
-        if (!ReadFile(pipeHandle, p, span, &bytesRead, NULL) || !bytesRead)
+        ssize_t n = recv(sock, p, span, 0);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
             return 0;
-        p += bytesRead;
-        span -= bytesRead;
+        p += (size_t) n;
+        span -= (size_t) n;
     }
     return 1;
 }
 
-static unsigned __stdcall handle_client(void *paramPtr)
+static int write_full(int sock, const void *src, size_t span)
 {
-    HANDLE pipeHandle = (HANDLE) paramPtr;
+    const unsigned char *p = (const unsigned char *) src;
+    while (span) {
+        ssize_t n = send(sock, p, span, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return 0;
+        p += (size_t) n;
+        span -= (size_t) n;
+    }
+    return 1;
+}
+
+static int recv_header_fds(int sock, void *hdr, size_t hdr_len, int *fds, uint32_t max_fds, uint32_t *got_fds)
+{
+    struct msghdr msg;
+    struct iovec iov;
+    char cbuf[CMSG_SPACE(sizeof(int) * CB_MAX_FDS)];
+    unsigned char *p = (unsigned char *) hdr;
+    size_t got = 0;
+    *got_fds = 0;
+    while (got < hdr_len) {
+        ssize_t n;
+        memset(&msg, 0, sizeof(msg));
+        iov.iov_base = p + got;
+        iov.iov_len = hdr_len - got;
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        if (got == 0) {
+            msg.msg_control = cbuf;
+            msg.msg_controllen = sizeof(cbuf);
+        }
+        n = recvmsg(sock, &msg, MSG_CMSG_CLOEXEC);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return 0;
+        if (got == 0) {
+            struct cmsghdr *cm;
+            for (cm = CMSG_FIRSTHDR(&msg); cm; cm = CMSG_NXTHDR(&msg, cm)) {
+                if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+                    uint32_t count = (uint32_t) ((cm->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+                    uint32_t i;
+                    int *src = (int *) CMSG_DATA(cm);
+                    for (i = 0; i < count; i++) {
+                        if (*got_fds < max_fds)
+                            fds[(*got_fds)++] = src[i];
+                        else
+                            close(src[i]);
+                    }
+                }
+            }
+        }
+        got += (size_t) n;
+    }
+    return 1;
+}
+
+static int send_header_fds(int sock, const void *hdr, size_t hdr_len, const int *fds, uint32_t fd_count)
+{
+    struct msghdr msg;
+    struct iovec iov;
+    char cbuf[CMSG_SPACE(sizeof(int) * CB_MAX_FDS)];
+    const unsigned char *p = (const unsigned char *) hdr;
+    size_t sent = 0;
+    while (sent < hdr_len) {
+        ssize_t n;
+        memset(&msg, 0, sizeof(msg));
+        iov.iov_base = (void *) (p + sent);
+        iov.iov_len = hdr_len - sent;
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        if (sent == 0 && fd_count > 0) {
+            struct cmsghdr *cm;
+            msg.msg_control = cbuf;
+            msg.msg_controllen = CMSG_SPACE(sizeof(int) * fd_count);
+            cm = CMSG_FIRSTHDR(&msg);
+            cm->cmsg_level = SOL_SOCKET;
+            cm->cmsg_type = SCM_RIGHTS;
+            cm->cmsg_len = CMSG_LEN(sizeof(int) * fd_count);
+            memcpy(CMSG_DATA(cm), fds, sizeof(int) * fd_count);
+        }
+        n = sendmsg(sock, &msg, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return 0;
+        sent += (size_t) n;
+    }
+    return 1;
+}
+
+static void close_fd_array(int *fds, uint32_t count)
+{
+    uint32_t i;
+    for (i = 0; i < count; i++) {
+        if (fds[i] >= 0)
+            close(fds[i]);
+    }
+}
+
+static void *handle_client(void *paramPtr)
+{
+    int sock = (int) (intptr_t) paramPtr;
     struct cb_request req;
     struct ub_fd fds[CB_MAX_FDS];
+    int recv_fds[CB_MAX_FDS];
+    uint32_t got_fds = 0;
+    struct ucred cred;
+    socklen_t cred_len = sizeof(cred);
     BinderProcess *s = NULL;
     BinderThread *thread = NULL;
-    ULONG pid = 0;
 
-    if (!GetNamedPipeClientProcessId(pipeHandle, &pid) || !read_full(pipeHandle, &req, sizeof(req)) || req.kind != CB_HELLO)
+    if (getsockopt(sock, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) != 0)
         goto closeSock;
+    if (!recv_header_fds(sock, &req, sizeof(req), recv_fds, CB_MAX_FDS, &got_fds) || req.kind != CB_HELLO) {
+        close_fd_array(recv_fds, got_fds);
+        goto closeSock;
+    }
 
-    EnterCriticalSection(&lockObj);
-    s = get_process(pid, &req);
+    pthread_mutex_lock(&lockObj);
+    s = get_process(cred.pid, &req, got_fds > 0 ? recv_fds[0] : -1);
+    if (got_fds > 1)
+        close_fd_array(recv_fds + 1, got_fds - 1);
     if (s) {
         thread = (BinderThread *) calloc(1, sizeof(*thread));
         if (thread) {
@@ -1200,19 +1373,51 @@ static unsigned __stdcall handle_client(void *paramPtr)
             s->refCount++;
         }
     }
-    LeaveCriticalSection(&lockObj);
+    pthread_mutex_unlock(&lockObj);
     if (!thread)
         goto closeSock;
 
-    while (read_full(pipeHandle, &req, sizeof(req))) {
+    while (recv_header_fds(sock, &req, sizeof(req), recv_fds, CB_MAX_FDS, &got_fds)) {
         struct cb_reply response;
-        DWORD written;
-        if (req.fd_count > CB_MAX_FDS || !read_full(pipeHandle, fds, req.fd_count * sizeof(fds[0])))
+        unsigned char *wbuf = NULL;
+        unsigned char *pbuf = NULL;
+        unsigned char out_buf[1024];
+        int out_fds[CB_MAX_FDS];
+        uint32_t out_fd_count = 0;
+        memset(&response, 0, sizeof(response));
+        if (req.fd_count > CB_MAX_FDS || req.write_len > 1024 * 1024 || req.payload_len > 4 * 1024 * 1024) {
+            close_fd_array(recv_fds, got_fds);
             break;
-        response.retVal = 0;
-        EnterCriticalSection(&lockObj);
+        }
+        if (req.fd_count && !read_full(sock, fds, req.fd_count * sizeof(fds[0]))) {
+            close_fd_array(recv_fds, got_fds);
+            break;
+        }
+        if (req.write_len) {
+            wbuf = (unsigned char *) malloc(req.write_len);
+            if (!wbuf || !read_full(sock, wbuf, req.write_len)) {
+                free(wbuf);
+                close_fd_array(recv_fds, got_fds);
+                break;
+            }
+        }
+        if (req.payload_len) {
+            pbuf = (unsigned char *) malloc(req.payload_len);
+            if (!pbuf || !read_full(sock, pbuf, req.payload_len)) {
+                free(wbuf);
+                free(pbuf);
+                close_fd_array(recv_fds, got_fds);
+                break;
+            }
+        }
+
+        pthread_mutex_lock(&lockObj);
         if (s->is_dead) {
             response.retVal = -ESRCH;
+        } else if (req.kind == CB_SET_MAP) {
+            attach_map(s, req.map_base, req.map_size, got_fds > 0 ? recv_fds[0] : -1);
+            if (got_fds > 0)
+                recv_fds[0] = -1;
         } else if (req.kind == CB_MAX_THREADS) {
             s->maxVal = req.val;
         } else if (req.kind == CB_SET_CONTEXT_MGR) {
@@ -1236,66 +1441,95 @@ static unsigned __stdcall handle_client(void *paramPtr)
                 if (other != thread)
                     other->retCode = 1;
             }
-            WakeAllConditionVariable(&wasChanged);
+            pthread_cond_broadcast(&wasChanged);
         } else if (req.kind == CB_THREAD_EXIT) {
             release_thread(thread);
         } else if (req.kind == CB_WRITE_READ) {
-            struct binder_write_read bwr;
-            if (!read_remote(s, req.arg, &bwr, sizeof(bwr))) {
-                response.retVal = -EFAULT;
-            } else {
-                if (bwr.write_size > 0)
-                    response.retVal = writeOut(s, thread, (uint32_t) bwr.write_buffer, bwr.write_size, &bwr.write_consumed,
-                                      fds, req.fd_count);
-                if (!response.retVal && bwr.read_size > 0)
-                    response.retVal = readIn(s, thread, (uint32_t) bwr.read_buffer, bwr.read_size, &bwr.read_consumed);
-                if (!s->is_dead && !write_remote(s, req.arg, &bwr, sizeof(bwr)))
-                    response.retVal = -EFAULT;
-            }
+            uint32_t wcons = 0;
+            if (req.write_len > 0)
+                response.retVal = writeOut(s, thread, wbuf, req.write_len, &wcons,
+                                           pbuf, req.payload_len, fds, recv_fds,
+                                           req.fd_count < got_fds ? req.fd_count : got_fds);
+            response.write_consumed = wcons;
+            if (!response.retVal && req.read_cap > 0)
+                response.retVal = readIn(s, thread, req.read_cap, req.val, out_buf,
+                                         &response.read_len, out_fds, &out_fd_count);
+            response.fd_count = out_fd_count;
         } else {
             response.retVal = -EINVAL;
         }
-        LeaveCriticalSection(&lockObj);
-        if (!WriteFile(pipeHandle, &response, sizeof(response), &written, NULL) || req.kind == CB_THREAD_EXIT)
+        pthread_mutex_unlock(&lockObj);
+
+        free(wbuf);
+        free(pbuf);
+        close_fd_array(recv_fds, got_fds);
+
+        if (!send_header_fds(sock, &response, sizeof(response), out_fds, out_fd_count)) {
+            close_fd_array(out_fds, out_fd_count);
+            break;
+        }
+        close_fd_array(out_fds, out_fd_count);
+        if (response.read_len && !write_full(sock, out_buf, response.read_len))
+            break;
+        if (req.kind == CB_THREAD_EXIT)
             break;
     }
 
-    EnterCriticalSection(&lockObj);
+    pthread_mutex_lock(&lockObj);
     if (!s->is_dead)
         release_thread(thread);
     free(thread);
     process_released(s);
-    LeaveCriticalSection(&lockObj);
+    pthread_mutex_unlock(&lockObj);
 
 closeSock:
-    FlushFileBuffers(pipeHandle);
-    DisconnectNamedPipe(pipeHandle);
-    CloseHandle(pipeHandle);
-    return 0;
+    close(sock);
+    return NULL;
+}
+
+static void runtime_sock_path(char *out, size_t size)
+{
+    const char *rt = getenv("ANDROIDPORT_RUNTIME");
+    if (!rt || !*rt)
+        rt = "/tmp/androidport";
+    mkdir(rt, 0700);
+    snprintf(out, size, "%s/binder.sock", rt);
 }
 
 int main(void)
 {
-    DWORD first = FILE_FLAG_FIRST_PIPE_INSTANCE;
-    InitializeCriticalSection(&lockObj);
-    InitializeConditionVariable(&wasChanged);
+    int server;
+    struct sockaddr_un addr;
+    char path[108];
+
+    signal(SIGPIPE, SIG_IGN);
     list_init(&processes);
+    runtime_sock_path(path, sizeof(path));
+    unlink(path);
+
+    server = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (server < 0)
+        return 1;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, path, sizeof(addr.sun_path) - 1);
+    if (bind(server, (struct sockaddr *) &addr, sizeof(addr)) != 0)
+        return 1;
+    chmod(path, 0600);
+    if (listen(server, 128) != 0)
+        return 1;
+
     for (;;) {
-        HANDLE pipeHandle = private_pipe(CB_PIPE_NAME, PIPE_ACCESS_DUPLEX | first,
-                                         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                                         PIPE_UNLIMITED_INSTANCES, 4096, 4096);
-        HANDLE worker;
-        if (pipeHandle == INVALID_HANDLE_VALUE)
+        int client = accept4(server, NULL, NULL, SOCK_CLOEXEC);
+        pthread_t worker;
+        if (client < 0) {
+            if (errno == EINTR)
+                continue;
             return 1;
-        first = 0;
-        if (!ConnectNamedPipe(pipeHandle, NULL) && GetLastError() != ERROR_PIPE_CONNECTED) {
-            CloseHandle(pipeHandle);
-            continue;
         }
-        worker = (HANDLE) _beginthreadex(NULL, 0, handle_client, pipeHandle, 0, NULL);
-        if (worker)
-            CloseHandle(worker);
+        if (pthread_create(&worker, NULL, handle_client, (void *) (intptr_t) client) == 0)
+            pthread_detach(worker);
         else
-            CloseHandle(pipeHandle);
+            close(client);
     }
 }

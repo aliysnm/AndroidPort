@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include "tags.h"
 
 #define VALUE_LIMIT 1024
@@ -94,7 +95,7 @@ static void vorbis_comments(const uint8_t *packet, size_t size, TagSink sink, vo
             return;
         for (j = 0; j < sizeof(fields) / sizeof(fields[0]); j++) {
             size_t n = strlen(fields[j].field);
-            if (length > n && entry[n] == '=' && !_strnicmp((const char *) entry, fields[j].field, n))
+            if (length > n && entry[n] == '=' && !strncasecmp((const char *) entry, fields[j].field, n))
                 emit_text(sink, context, fields[j].name, entry + n + 1, length - n - 1);
         }
     }

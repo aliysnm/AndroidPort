@@ -1,8 +1,8 @@
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
 #include <GL/gl.h>
+#include <GL/glx.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "egl_present.h"
 
 #define PRESENT_FRAMEBUFFER 0x8D40
@@ -11,34 +11,34 @@
 #define PRESENT_SHORT_565 0x8363
 #define FRAMES_PER_SECOND 60
 
-typedef void (APIENTRY *BindFramebuffer)(GLenum, GLuint);
+typedef void (*BindFramebuffer)(GLenum, GLuint);
 
 static BindFramebuffer bind_framebuffer(void)
 {
-    BindFramebuffer call = (BindFramebuffer) wglGetProcAddress("glBindFramebuffer");
-    return call ? call : (BindFramebuffer) wglGetProcAddress("glBindFramebufferEXT");
+    BindFramebuffer call = (BindFramebuffer) glXGetProcAddress((const GLubyte *) "glBindFramebuffer");
+    return call ? call : (BindFramebuffer) glXGetProcAddress((const GLubyte *) "glBindFramebufferEXT");
+}
+
+static long long now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long) ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
 static void pace(EglPresent *state)
 {
-    LARGE_INTEGER now, frequency;
-    long long period, left;
-    QueryPerformanceFrequency(&frequency);
-    QueryPerformanceCounter(&now);
-    period = frequency.QuadPart / FRAMES_PER_SECOND;
-    left = state->last + period - now.QuadPart;
-    if (state->last && left > 0) {
-        LARGE_INTEGER due;
-        due.QuadPart = -(left * 10000000 / frequency.QuadPart);
-        if (!state->timer)
-            state->timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002, TIMER_ALL_ACCESS);
-        if (state->timer && SetWaitableTimer(state->timer, &due, 0, NULL, NULL, FALSE))
-            WaitForSingleObject(state->timer, 50);
-        else
-            Sleep((DWORD) (left * 1000 / frequency.QuadPart));
-        QueryPerformanceCounter(&now);
+    long long now = now_ns();
+    long long period = 1000000000LL / FRAMES_PER_SECOND;
+    long long target = state->last + period;
+    if (state->last && target > now) {
+        struct timespec ts;
+        ts.tv_sec = (time_t) (target / 1000000000LL);
+        ts.tv_nsec = (long) (target % 1000000000LL);
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
+        now = now_ns();
     }
-    state->last = now.QuadPart;
+    state->last = now;
 }
 
 void egl_present(EglPresent *state, void *window, int width, int height)
@@ -63,7 +63,7 @@ void egl_present(EglPresent *state, void *window, int width, int height)
         format = PRESENT_BGRA;
     }
     row = (size_t) width * bytes;
-    needed = row * height;
+    needed = row * (size_t) height;
     if (needed > state->capacity) {
         free(state->pixels);
         state->pixels = (unsigned char *) malloc(needed);
@@ -94,7 +94,5 @@ void egl_present(EglPresent *state, void *window, int width, int height)
 void egl_present_free(EglPresent *state)
 {
     free(state->pixels);
-    if (state->timer)
-        CloseHandle(state->timer);
     memset(state, 0, sizeof(*state));
 }
